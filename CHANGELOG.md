@@ -27,8 +27,8 @@ Initial production release of `fuzzymatch-finance` — corporate finance, accoun
 - **Policy Routing & Guardrails** (`fuzzymatch_finance.policy.MappingPolicy`):
   Configurable auto-accept and review thresholds with thin-evidence candidate guards.
 - **Audit Logging & Agreement Metrics**:
-  - `AuditEvent` and `AuditLog`: Structured JSONL audit trails with execution metadata.
+  - `AuditEvent` and `AuditLog`: Hash-chained JSONL audit trails (`verify_audit_jsonl`) with execution metadata.
   - `agreement.gold_set_report`: Cohen's kappa and consensus tracking against curated gold standards.
-  - 5-key cryptographic reproducibility manifest (`config_hash`, `lexicon_hash`, `data_hash`, `code_version`, `deps_fingerprint`).
+  - Full 256-bit SHA-256 reproducibility manifest (`config_hash`, `lexicon_hash`, `data_hash`, `code_version`, `deps_fingerprint`, `finance_version`, `fuzzymatch_version`, `timestamp`, `rows_source`, `rows_target`, `run_id`, `audit_root_hash`).
 - **CLI & Automated Mapping**:
   - `fuzzymatch-finance` command-line interface and `auto_match_finance` workflow pipeline.

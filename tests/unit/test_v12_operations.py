@@ -162,7 +162,11 @@ class TestOverridesAffectScoring:
         }
     )
 
-    def _run(self, overrides: dict[str, str] | None) -> MappingResult:
+    def _run(
+        self,
+        overrides: dict[str, str] | None,
+        target: pd.DataFrame | None = None,
+    ) -> MappingResult:
         from fuzzymatch import FSClassifier, Matcher
         from fuzzymatch.blocking import SortedNeighborhood
 
@@ -180,17 +184,65 @@ class TestOverridesAffectScoring:
             fuzzy_scoring_field="local_account",
             lexicon_overrides=overrides,
         )
-        return job.run(self.SRC.copy(), self.TGT.copy())
+        return job.run(self.SRC.copy(), (target if target is not None else self.TGT).copy())
 
     def test_override_improves_score_for_mapped_synonym(self) -> None:
-        base = self._run(None)
-        boosted = self._run({"hp": "hire purchase"})
+        # Skewed CoA corpus: "Hire Purchase Loans" is rare alongside repeated generic accounts
+        # so signed Winkler/Splink TF adjustment rewards rare exact agreement.
+        skewed_tgt = pd.DataFrame(
+            {
+                "target_account": [
+                    "Hire Purchase Loans",
+                    "Trade Creditors",
+                    "Payroll Costs",
+                    *[f"Rent Expense {i}" for i in range(1, 7)],
+                ],
+                "local_account": [
+                    "Hire Purchase Loans",
+                    "Trade Creditors",
+                    "Payroll Costs",
+                    *["Rent Expense"] * 6,
+                ],
+            }
+        )
+        base = self._run(None, target=skewed_tgt)
+        boosted = self._run({"hp": "hire purchase"}, target=skewed_tgt)
         base_score = float(base.evidence["fuzzy_score"].max())
         boost_score = float(boosted.evidence["fuzzy_score"].max())
         assert boost_score > base_score
         base_hp = base.evidence[base.evidence["source_local_account"] == "HP Loans"]
         boost_hp = boosted.evidence[boosted.evidence["source_local_account"] == "HP Loans"]
         assert float(boost_hp.iloc[0]["fuzzy_score"]) > float(base_hp.iloc[0]["fuzzy_score"])
+
+        # On the uniform self.TGT corpus, signed TF shift is 0.0; verify the underlying
+        # field similarity for "HP Loans" -> "Hire Purchase Loans" jumps from < 0.6 to 1.0.
+        from fuzzymatch import FSClassifier, Matcher, SortedNeighborhood
+
+        sims: list[float] = []
+        for ov in (None, {"hp": "hire purchase"}):
+            m = Matcher(
+                link_type="link",
+                blocking=SortedNeighborhood(["local_account"], window=5),
+                classifier=FSClassifier(),
+                scoring_fields=["local_account"],
+                term_frequency=True,
+            )
+            job = FinanceMappingJob(
+                rule_set=MappingRuleSet(rules=[]),
+                policy=MappingPolicy(auto_accept_threshold=0.9, review_threshold=0.6),
+                fuzzy_matcher=m,
+                fuzzy_scoring_field="local_account",
+                lexicon_overrides=ov,
+            )
+            job.run(self.SRC.copy(), self.TGT.copy())
+            hp_sim = max(
+                d.explanation.field_scores[0].score
+                for d in m.decisions()
+                if d.left_id == 0 and d.right_id == 0
+            )
+            sims.append(hp_sim)
+        assert sims[0] < 0.6
+        assert sims[1] == pytest.approx(1.0)
 
     def test_override_flips_best_candidate_target(self) -> None:
         base = self._run(None)

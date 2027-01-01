@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +15,36 @@ import pandas as pd
 
 if TYPE_CHECKING:
     from .label_store import LabeledPairStore
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+_MISSING_RULE_MARKERS = frozenset({"", "nan", "none", "<na>", "null", "n/a", "nat"})
+
+
+def _is_missing_or_placeholder(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        if bool(pd.isna(value)):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip().lower() in _MISSING_RULE_MARKERS
 
 
 @dataclass(frozen=True)
@@ -31,6 +63,7 @@ _SOURCE_ID_ALIASES = (
     "source_vendor_id",
     "source_customer_id",
     "source_local_account",
+    "local_account",
     "left_id",
     "source_key",
 )
@@ -46,11 +79,22 @@ class MappingRule:
     condition: dict[str, Any]
     target: dict[str, Any]
 
+    def __post_init__(self) -> None:
+        if not self.condition:
+            raise ValueError(f"MappingRule {self.rule_id!r} condition cannot be empty")
+        for cond_k, cond_v in self.condition.items():
+            if _is_missing_or_placeholder(cond_v):
+                raise ValueError(
+                    f"MappingRule {self.rule_id!r} condition {cond_k!r} cannot be null/placeholder ({cond_v!r})"
+                )
+
     def applies_to(self, row: pd.Series | dict[str, Any] | str | int) -> bool:
         """Check whether this rule matches the given row or scalar identifier."""
         # 1. Scalar query support (e.g. ruleset.match("VEND-0101"))
         if isinstance(row, (str, int)):
             query = str(row)
+            if _is_missing_or_placeholder(query):
+                return False
             # Match directly in condition values
             if any(str(val) == query for val in self.condition.values()):
                 return True
@@ -60,15 +104,19 @@ class MappingRule:
 
         # 2. Tabular row / dict mapping evaluation
         # Legacy GL prefix & company code support
-        company_code = str(row.get("company_code", ""))
-        local_account = str(row.get("local_account", ""))
-        prefix = str(self.condition.get("local_account_prefix", ""))
-        required_company = str(self.condition.get("company_code", ""))
+        if "company_code" in self.condition:
+            raw_company = row.get("company_code")
+            if _is_missing_or_placeholder(raw_company):
+                return False
+            if str(raw_company) != str(self.condition["company_code"]):
+                return False
 
-        if required_company and company_code != required_company:
-            return False
-        if prefix and not local_account.startswith(prefix):
-            return False
+        if "local_account_prefix" in self.condition:
+            raw_local = row.get("local_account")
+            if _is_missing_or_placeholder(raw_local):
+                return False
+            if not str(raw_local).startswith(str(self.condition["local_account_prefix"])):
+                return False
 
         # General entity dictionary condition matching
         for cond_k, cond_v in self.condition.items():
@@ -89,6 +137,8 @@ class MappingRule:
             else:
                 return False
 
+            if _is_missing_or_placeholder(row_val):
+                return False
             if str(row_val) != str(cond_v):
                 return False
 
@@ -133,18 +183,40 @@ class MappingRuleSet:
         return self.rules[index]
 
     def apply(self, row: pd.Series | dict[str, Any] | str | int) -> RuleResult:
-        """Evaluate all rules by priority; return the first match."""
+        """Evaluate all rules by priority; detect equal-priority target conflicts.
+
+        If multiple rules at the winning (lowest) priority match with identical
+        targets, returns the first (by ``rule_id``). If they map to conflicting
+        targets, fails closed with ``decision_status='rule_conflict'``.
+        """
+        winning_priority: int | None = None
+        matches: list[RuleResult] = []
         for rule in self.rules:
+            if winning_priority is not None and rule.priority > winning_priority:
+                break
             result = rule.evaluate(row)
             if result.matched:
-                return result
-        return RuleResult(
-            matched=False,
-            decision_status="unresolved",
-            target=None,
-            reason_codes=[],
-            rule_id=None,
-        )
+                winning_priority = rule.priority
+                matches.append(result)
+        if not matches:
+            return RuleResult(
+                matched=False,
+                decision_status="unresolved",
+                target=None,
+                reason_codes=[],
+                rule_id=None,
+            )
+        if len(matches) > 1:
+            unique_targets = {json.dumps(m.target, sort_keys=True, default=str) for m in matches}
+            if len(unique_targets) > 1:
+                return RuleResult(
+                    matched=False,
+                    decision_status="rule_conflict",
+                    target=None,
+                    reason_codes=["conflicting_equal_priority_rules"],
+                    rule_id=None,
+                )
+        return sorted(matches, key=lambda m: str(m.rule_id))[0]
 
     def match(self, key_or_row: str | int | pd.Series | dict[str, Any]) -> str | None:
         """Convenience method returning the matched target identifier or None."""
@@ -179,9 +251,7 @@ class MappingRuleSet:
         }
         text = json.dumps(payload, indent=indent, sort_keys=True)
         if path is not None:
-            p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            _atomic_write_text(Path(path), text)
         return text
 
     @classmethod
@@ -250,11 +320,10 @@ class MappingRuleSet:
         df = pd.DataFrame(
             rows, columns=["rule_id", "description", "priority", "condition", "target"]
         )
+        csv_text = df.to_csv(index=False)
         if path is not None:
-            p = Path(path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            df.to_csv(p, index=False)
-        return df.to_csv(index=False)
+            _atomic_write_text(Path(path), csv_text)
+        return csv_text
 
     @classmethod
     def from_csv(cls, source: Path | str) -> MappingRuleSet:

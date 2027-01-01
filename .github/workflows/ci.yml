@@ -49,6 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,8 +62,9 @@ jobs:
           path: fuzzymatch
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
+          cache-dependency-path: fuzzymatch-finance/pyproject.toml
       - run: pip install -e "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
       - working-directory: fuzzymatch-finance
         run: pytest tests/unit tests/adversarial tests/e2e --cov=src/fuzzymatch_finance --cov-report=term-missing --cov-fail-under=95

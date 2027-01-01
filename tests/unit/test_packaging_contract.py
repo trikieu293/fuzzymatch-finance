@@ -75,6 +75,33 @@ class TestCoreDependencyContract:
         deps = _load_pyproject()["project"]["dependencies"]
         assert any(d.startswith("fuzzymatch>=") for d in deps)
 
+    def test_no_internal_fuzzymatch_submodule_imports(self) -> None:
+        import ast
+
+        src_dir = REPO_ROOT / "src" / "fuzzymatch_finance"
+        violations: list[str] = []
+        for py_file in sorted(src_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module is not None:
+                    if node.module.startswith("fuzzymatch."):
+                        violations.append(f"{py_file.name}:{node.lineno}: from {node.module}")
+                elif isinstance(node, ast.Import):
+                    violations.extend(
+                        f"{py_file.name}:{node.lineno}: import {alias.name}"
+                        for alias in node.names
+                        if alias.name.startswith("fuzzymatch.")
+                    )
+        assert not violations, f"Internal fuzzymatch submodule imports found: {violations}"
+
+    def test_default_accounting_synonyms_is_immutable(self) -> None:
+        import pytest
+
+        from fuzzymatch_finance import DEFAULT_ACCOUNTING_SYNONYMS
+
+        with pytest.raises(TypeError):
+            DEFAULT_ACCOUNTING_SYNONYMS["x"] = "y"  # type: ignore[index]
+
 
 class TestLocalResearchIgnored:
     """Finance repository must ignore local research and prune it from distributions."""

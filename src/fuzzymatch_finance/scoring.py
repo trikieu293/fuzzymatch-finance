@@ -12,10 +12,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from fuzzymatch.normalize.legal import strip_legal_suffixes
-from fuzzymatch.scoring.date import DateWindowScorer, date_window_score
-from fuzzymatch.scoring.numeric import NumericProximityScorer, amount_proximity_score
-from fuzzymatch.scoring.rapidfuzz_wrapper import RapidFuzzScorer
+from fuzzymatch import (
+    DateWindowScorer,
+    NumericProximityScorer,
+    RapidFuzzScorer,
+    amount_proximity_score,
+    date_window_score,
+    strip_legal_suffixes,
+)
 
 __all__ = [
     "FinancialCompositeScorer",

@@ -33,18 +33,17 @@ def generate_vendor_benchmark(
     gen = SMBDataGenerator(seed=seed)
     canonical = gen.generate_canonical_entities(count=n_canonical)
 
-    erp_rows: list[dict[str, Any]] = []
-    for ent in canonical:
-        erp_rows.append(
-            {
-                "vendor_id": ent["canonical_id"],
-                "vendor_name": ent["full_name"],
-                "tax_id": ent["tax_id"],
-                "city": ent["city"],
-                "state": ent["state"],
-                "zip_code": ent["zip_code"],
-            }
-        )
+    erp_rows: list[dict[str, Any]] = [
+        {
+            "vendor_id": ent["canonical_id"],
+            "vendor_name": ent["full_name"],
+            "tax_id": ent["tax_id"],
+            "city": ent["city"],
+            "state": ent["state"],
+            "zip_code": ent["zip_code"],
+        }
+        for ent in canonical
+    ]
     df_erp = pd.DataFrame(erp_rows)
 
     ap_rows: list[dict[str, Any]] = []

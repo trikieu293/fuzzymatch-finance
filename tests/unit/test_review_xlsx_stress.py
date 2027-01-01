@@ -249,7 +249,7 @@ def test_stress_extreme_string_lengths_and_multiline(tmp_path: Path) -> None:
     assert isinstance(df_imp, pd.DataFrame)
     assert len(df_imp) == 5
 
-    desc_map = dict(zip(df_imp["source_id"], df_imp["description"]))
+    desc_map = dict(zip(df_imp["source_id"], df_imp["description"], strict=True))
     assert desc_map["LONG_1"] == long_str_1
     assert desc_map["LONG_2"] == long_str_2
     assert desc_map["MULTI"] == multiline_str

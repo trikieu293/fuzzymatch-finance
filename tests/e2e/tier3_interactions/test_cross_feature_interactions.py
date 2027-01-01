@@ -48,7 +48,7 @@ def test_interaction_multipass_to_star_clustering() -> Any:
 
     # Pairs from blocker are (left_idx, right_idx)
     # Map to node IDs
-    pairs = [(df_l.iloc[l]["id"], df_r.iloc[r]["id"]) for l, r in ci.pairs]
+    pairs = [(df_l.iloc[left]["id"], df_r.iloc[right]["id"]) for left, right in ci.pairs]
     weights = [0.95] * len(pairs)
 
     clusterer = star_cluster_cls(cutoff=0.80, verify_clique=True)

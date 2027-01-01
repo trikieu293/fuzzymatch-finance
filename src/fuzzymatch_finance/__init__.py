@@ -31,7 +31,7 @@ from .lexicon import (
     legal_entity_normalizer,
     strip_legal_suffixes,
 )
-from .logging import AuditEvent, AuditLog
+from .logging import AuditEvent, AuditLog, verify_audit_jsonl
 from .policy import MappingPolicy
 from .results import MappingResult
 from .review_xlsx import (
@@ -78,4 +78,5 @@ __all__ = [
     "validate_cusip_check_digit",
     "validate_iban",
     "validate_lei",
+    "verify_audit_jsonl",
 ]

@@ -69,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Run all tiers
         target_paths.append(str(e2e_dir))
 
-    pytest_args = target_paths + ["-rs"]
+    pytest_args = [*target_paths, "-rs"]
     if args.verbose:
         pytest_args.append("-v")
     if args.keyword:

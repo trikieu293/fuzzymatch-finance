@@ -219,7 +219,9 @@ def test_crlf_newlines_do_not_duplicate(tmp_path: Path) -> None:
     df_imp = import_review_xlsx(xlsx_path, as_dataframe=True)
     assert isinstance(df_imp, pd.DataFrame)
     assert len(df_imp) == 5
-    notes_imported = dict(zip(df_imp["source_id"].to_list(), df_imp["notes"].to_list()))
+    notes_imported = dict(
+        zip(df_imp["source_id"].to_list(), df_imp["notes"].to_list(), strict=True)
+    )
 
     # CRITICAL INVARIANT: The imported text must NOT have duplicated newlines (\n\n instead of \n)
     assert notes_imported["CRLF_1"] == "Line 1\nLine 2\nLine 3"
@@ -330,7 +332,7 @@ def test_adversarial_crlf_edge_cases(tmp_path: Path) -> None:
     df_imp = import_review_xlsx(p, as_dataframe=True)
     assert isinstance(df_imp, pd.DataFrame)
     assert len(df_imp) == 4  # 3 accept + 1 reject
-    payloads = dict(zip(df_imp["source_id"].to_list(), df_imp["payload"].to_list()))
+    payloads = dict(zip(df_imp["source_id"].to_list(), df_imp["payload"].to_list(), strict=True))
 
     assert payloads["ID1"] == "\nStart with CRLF"
     assert "\r" not in payloads["ID1"]

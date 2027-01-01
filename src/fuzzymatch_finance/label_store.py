@@ -1,4 +1,4 @@
-"""CSV-backed store for labeled pairs captured from the review workflow."""
+"""CSV-backed append-only store for labeled pairs captured from the review workflow."""
 
 from __future__ import annotations
 
@@ -17,6 +17,28 @@ from .rules import MappingRule, MappingRuleSet
 
 _COLUMNS = ["left_key", "right_key", "label", "labeler", "timestamp", "dataset_tag"]
 _KEY_COLUMNS = ["left_key", "right_key", "dataset_tag"]
+_STR_DTYPES = {
+    "left_key": "string",
+    "right_key": "string",
+    "labeler": "string",
+    "timestamp": "string",
+    "dataset_tag": "string",
+}
+
+
+def _atomic_write_csv_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 @dataclass(frozen=True)
@@ -45,12 +67,13 @@ class LabeledPair:
 
 
 class LabeledPairStore:
-    """Append/upsert labeled pairs to a CSV file.
+    """Append-only CSV store for labeled pairs with latest-wins projection.
 
-    The unit of uniqueness is ``(left_key, right_key, dataset_tag)``:
-    recording the same triple again replaces the earlier label (latest wins),
-    enabling correction of mistakes without history bloat.
-    Writes are atomic (temp file + os.replace).
+    All revisions are preserved immutably on disk (accessible via :meth:`history`).
+    :meth:`frame`, :meth:`all`, :meth:`for_dataset`, and ``len()`` project the
+    latest decision per ``(left_key, right_key, dataset_tag)``.
+    String keys are read with explicit string dtype to preserve leading zeros.
+    Writes are atomic (unique temp file + fsync + os.replace).
     """
 
     def __init__(self, path: Path | str):
@@ -70,11 +93,7 @@ class LabeledPairStore:
         dataset_tag: str = "default",
         timestamp: datetime | None = None,
     ) -> None:
-        """Record (or overwrite) one pair label.
-
-        Validation lives on :class:`LabeledPair`; the explicit check here just
-        gives a friendlier error at the call site.
-        """
+        """Append one pair label revision."""
         if label not in (0, 1):
             raise ValueError(f"label must be 0 or 1, got {label!r}")
         ts = timestamp or datetime.now(UTC)
@@ -92,9 +111,9 @@ class LabeledPairStore:
         )
 
     def extend(self, pairs: Iterable[LabeledPair]) -> None:
-        """Upsert several :class:`LabeledPair` rows in one write."""
+        """Append several :class:`LabeledPair` revisions atomically in one write."""
         incoming = list(pairs)
-        frame = self.frame()
+        raw_existing = self._raw_frame()
         new_rows = pd.DataFrame(
             [
                 {
@@ -109,25 +128,43 @@ class LabeledPairStore:
             ],
             columns=_COLUMNS,
         )
-        merged = pd.concat([frame, new_rows], ignore_index=True)
-        merged = merged.drop_duplicates(subset=_KEY_COLUMNS, keep="last")
-        merged = merged.sort_values(_KEY_COLUMNS, kind="stable").reset_index(drop=True)
-        tmp_path = self._path.with_suffix(self._path.suffix + ".tmp")
-        merged.to_csv(tmp_path, index=False)
-        os.replace(tmp_path, self._path)
+        appended = pd.concat([raw_existing, new_rows], ignore_index=True)
+        _atomic_write_csv_text(self._path, appended.to_csv(index=False))
 
     # ------------------------------------------------------------------
     # Read path
     # ------------------------------------------------------------------
 
-    def frame(self) -> pd.DataFrame:
-        """All stored labels as a DataFrame with the contract columns."""
+    def _raw_frame(self) -> pd.DataFrame:
         if not self._path.exists() or self._path.stat().st_size == 0:
             return pd.DataFrame(columns=_COLUMNS)
-        return pd.read_csv(self._path)
+        return pd.read_csv(self._path, dtype=_STR_DTYPES, keep_default_na=False)
+
+    def frame(self) -> pd.DataFrame:
+        """Latest deduplicated labels per ``(left_key, right_key, dataset_tag)``."""
+        raw = self._raw_frame()
+        if raw.empty:
+            return raw
+        merged = raw.drop_duplicates(subset=_KEY_COLUMNS, keep="last")
+        return merged.sort_values(_KEY_COLUMNS, kind="stable").reset_index(drop=True)
+
+    def history(self) -> list[LabeledPair]:
+        """All immutable historical label revisions in append order."""
+        raw = self._raw_frame()
+        return [
+            LabeledPair(
+                left_key=str(row.left_key),
+                right_key=str(row.right_key),
+                label=int(cast(int, row.label)),
+                labeler=str(row.labeler),
+                timestamp=_parse_ts(row.timestamp),
+                dataset_tag=str(row.dataset_tag),
+            )
+            for row in raw.itertuples(index=False)
+        ]
 
     def all(self) -> list[LabeledPair]:
-        """All stored labels as typed records, ordered by key columns."""
+        """Latest stored labels as typed records, ordered by key columns."""
         frame = self.frame()
         return [
             LabeledPair(
@@ -161,75 +198,74 @@ def capture_labels(
     labeler: str = "review",
     include_approved: bool = True,
 ) -> int:
-    """Persist training labels from a mapping run.
+    """Persist training labels from a mapping run in one atomic batch write."""
+    batch: list[LabeledPair] = []
+    now = datetime.now(UTC)
 
-    Approved rows are recorded as positives (labeler ``"rules"``). Review rows
-    whose source account appears in ``outcomes`` are recorded against their
-    suggested target with the reviewer's accept/reject decision; sources
-    without an outcome or without a suggested target are skipped.
-
-    Args:
-        store: Destination store.
-        result: A :class:`~fuzzymatch_finance.results.MappingResult`.
-        outcomes: ``{source_local_account: accepted?}`` for resolved reviews.
-        dataset_tag: Logical dataset name for the labels.
-        labeler: Attribution string for review-sourced labels.
-        include_approved: Whether rule/fuzzy-approved pairs become positives.
-
-    Returns:
-        Number of labels written.
-    """
-    written = 0
     approved = result.approved_mappings_dataframe()
     if include_approved and not approved.empty:
-        for row in approved.itertuples(index=False):
-            store.record(
-                str(row.source_local_account),
-                str(row.target_account),
-                1,
+        batch.extend(
+            LabeledPair(
+                left_key=str(row.source_local_account),
+                right_key=str(row.target_account),
+                label=1,
                 labeler="rules",
+                timestamp=now,
                 dataset_tag=dataset_tag,
             )
-            written += 1
-
-    if not outcomes:
-        return written
-
-    review = result.review_queue_dataframe()
-    evidence_target = {}
-    evidence = result.evidence_dataframe()
-    if not evidence.empty and {"source_local_account", "target_account"} <= set(evidence.columns):
-        evidence_target = dict(zip(evidence["source_local_account"], evidence["target_account"]))
-
-    review_sources = set()
-    if not review.empty and "source_local_account" in review.columns:
-        review_sources = set(review["source_local_account"])
-
-    for source, accepted in outcomes.items():
-        if source not in review_sources:
-            continue
-        target = evidence_target.get(source)
-        row_mask = review["source_local_account"] == source
-        if (
-            target is None
-            and not review.empty
-            and "suggested_target" in review.columns
-            and row_mask.any()
-        ):
-            candidate = review.loc[row_mask, "suggested_target"].iloc[0]
-            if pd.notna(candidate):
-                target = candidate
-        if target is None:
-            continue
-        store.record(
-            str(source),
-            str(target),
-            int(bool(accepted)),
-            labeler=labeler,
-            dataset_tag=dataset_tag,
+            for row in approved.itertuples(index=False)
         )
-        written += 1
-    return written
+
+    if outcomes:
+        review = result.review_queue_dataframe()
+        evidence_target: dict[str, object] = {}
+        evidence = result.evidence_dataframe()
+        if not evidence.empty and {"source_local_account", "target_account"} <= set(
+            evidence.columns
+        ):
+            evidence_target = dict(
+                zip(
+                    evidence["source_local_account"].astype(str),
+                    evidence["target_account"],
+                    strict=True,
+                )
+            )
+
+        review_sources = set()
+        if not review.empty and "source_local_account" in review.columns:
+            review_sources = set(review["source_local_account"].astype(str))
+
+        for source, accepted in outcomes.items():
+            src_key = str(source)
+            if src_key not in review_sources:
+                continue
+            target = evidence_target.get(src_key)
+            row_mask = review["source_local_account"].astype(str) == src_key
+            if (
+                target is None
+                and not review.empty
+                and "suggested_target" in review.columns
+                and row_mask.any()
+            ):
+                candidate = review.loc[row_mask, "suggested_target"].iloc[0]
+                if pd.notna(candidate):
+                    target = candidate
+            if target is None:
+                continue
+            batch.append(
+                LabeledPair(
+                    left_key=src_key,
+                    right_key=str(target),
+                    label=int(bool(accepted)),
+                    labeler=labeler,
+                    timestamp=now,
+                    dataset_tag=dataset_tag,
+                )
+            )
+
+    if batch:
+        store.extend(batch)
+    return len(batch)
 
 
 def synthesize_rules_from_reviews(
@@ -241,23 +277,20 @@ def synthesize_rules_from_reviews(
     dataset_tag: str = "default",
     labeler: str = "review",
     priority_start: int = 100,
+    *,
+    approver_id: str | None = None,
+    require_sod: bool = False,
 ) -> tuple[MappingRuleSet, LabeledPairStore]:
-    """Converts accepted/rejected pairs into persistent MappingRule instances while updating LabelStore.
+    """Convert accepted/rejected pairs into MappingRule instances while updating LabelStore."""
+    if require_sod or approver_id is not None:
+        if not approver_id or not str(approver_id).strip():
+            raise ValueError("Segregation of duties violation: approver_id is required")
+        if str(approver_id).strip() == str(labeler).strip():
+            raise ValueError(
+                f"Segregation of duties violation: approver_id ({approver_id!r}) "
+                f"must differ from labeler ({labeler!r})"
+            )
 
-    Args:
-        review_df: Curated review queue DataFrame or ReviewDecisions container.
-        label_store: Optional destination store (instance, path, or None). If None, provisions
-            an isolated temporary LabeledPairStore.
-        source_id_col: Column name identifying source entities.
-        target_id_col: Column name identifying target entities.
-        decision_col: Column name containing review decisions ('accept', 'reject', 'pending').
-        dataset_tag: Tag for partitioning labeled pairs in LabelStore.
-        labeler: Attribution identifier for curated decisions.
-        priority_start: Initial priority number for synthesized rules.
-
-    Returns:
-        tuple[MappingRuleSet, LabeledPairStore]: Synthesized ruleset and updated audit store.
-    """
     # 1. Resolve store destination
     if label_store is None:
         with tempfile.NamedTemporaryFile(suffix="_labels.csv", delete=False) as tmp_file:
@@ -289,6 +322,7 @@ def synthesize_rules_from_reviews(
             "source_id",
             "source_vendor_id",
             "source_local_account",
+            "local_account",
             "source_customer_id",
             "left_id",
         ):
@@ -326,10 +360,11 @@ def synthesize_rules_from_reviews(
             missing.append(decision_col)
         raise ValueError(f"review DataFrame missing required columns: {missing}")
 
+    has_company = "company_code" in work_input.columns
+    selected_cols = [src_col, tgt_col, dec_col] + (["company_code"] if has_company else [])
+
     # 4. Clean and normalize decisions
-    work_df = (
-        work_input[[src_col, tgt_col, dec_col]].copy().dropna(subset=[src_col, tgt_col, dec_col])
-    )
+    work_df = work_input[selected_cols].copy().dropna(subset=[src_col, tgt_col, dec_col])
     work_df[src_col] = work_df[src_col].astype(str).str.strip()
     work_df[tgt_col] = work_df[tgt_col].astype(str).str.strip()
     work_df["clean_decision"] = work_df[dec_col].astype(str).str.strip().str.lower()
@@ -343,14 +378,17 @@ def synthesize_rules_from_reviews(
     pairs_to_record: list[LabeledPair] = []
     resolved_rows: list[dict[str, Any]] = []
 
-    # Deduplicate within batch preserving latest decision (keep='last')
-    deduped = work_df.drop_duplicates(subset=[src_col, tgt_col], keep="last")
+    dedup_subset = [src_col, tgt_col] + (["company_code"] if has_company else [])
+    deduped = work_df.drop_duplicates(subset=dedup_subset, keep="last")
 
     now = datetime.now(UTC)
     for row in deduped.itertuples(index=False):
         s_val = getattr(row, src_col)
         t_val = getattr(row, tgt_col)
         d_val = row.clean_decision
+        comp_val = row.company_code if has_company else None
+        if comp_val is not None and pd.isna(comp_val):
+            comp_val = None
 
         if d_val in accept_tokens:
             label = 1
@@ -376,37 +414,49 @@ def synthesize_rules_from_reviews(
                     "target_id": t_val,
                     "orig_src_col": src_col,
                     "orig_tgt_col": tgt_col,
+                    "company_code": str(comp_val).strip() if comp_val is not None else "",
                 }
             )
 
-    # 5. Atomic upsert to LabelStore
+    # 5. Atomic append to LabelStore
     if pairs_to_record:
         store.extend(pairs_to_record)
 
     if not resolved_rows:
         return MappingRuleSet([]), store
 
-    # 6. Deduplicate accepted source mappings (keep latest accepted per source_id)
-    acc_df = pd.DataFrame(resolved_rows).drop_duplicates(subset=["source_id"], keep="last")
+    # 6. Deduplicate accepted source mappings (keep latest accepted per (company_code, source_id))
+    acc_df = pd.DataFrame(resolved_rows).drop_duplicates(
+        subset=["company_code", "source_id"], keep="last"
+    )
 
-    # 7. Synthesize deterministic MappingRule instances
+    # 7. Synthesize deterministic MappingRule instances compatible with FinanceMappingJob
     synthesized_rules: list[MappingRule] = []
     for idx, r in enumerate(acc_df.itertuples(index=False)):
         s_id = str(r.source_id)
         t_id = str(r.target_id)
         orig_s = str(r.orig_src_col)
         orig_t = str(r.orig_tgt_col)
+        comp_id = str(r.company_code)
 
+        cond_key = "local_account" if orig_s == "source_local_account" else orig_s
+        condition: dict[str, Any] = {cond_key: s_id}
+        if comp_id:
+            condition["company_code"] = comp_id
+
+        target: dict[str, Any] = (
+            {"target_account": t_id, "suggested_target": t_id}
+            if orig_t == "suggested_target"
+            else {orig_t: t_id}
+        )
+
+        rule_suffix = f"{comp_id}_{s_id}_{t_id}" if comp_id else f"{s_id}_{t_id}"
         rule = MappingRule(
-            rule_id=f"rule_{s_id}_{t_id}",
+            rule_id=f"rule_{rule_suffix}",
             description=f"Curated review mapping: {s_id} -> {t_id}",
             priority=priority_start + idx,
-            condition={
-                orig_s: s_id,
-            },
-            target={
-                orig_t: t_id,
-            },
+            condition=condition,
+            target=target,
         )
         synthesized_rules.append(rule)
 
@@ -424,7 +474,7 @@ def _parse_ts(value: object) -> datetime:
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:  # pragma: no cover - python < 3.11 fallback
-        parsed = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+        parsed = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)

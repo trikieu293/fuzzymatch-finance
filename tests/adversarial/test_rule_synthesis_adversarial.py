@@ -335,43 +335,43 @@ class TestCLISyntaxPermutationMatrix:
     @pytest.mark.parametrize(
         "syntax_args",
         [
-            lambda l, r, o: ["match", "-l", str(l), str(r), "-o", str(o)],  # -l L R
-            lambda l, r, o: ["match", str(l), "-r", str(r), "-o", str(o)],  # L -r R
-            lambda l, r, o: [
+            lambda left, r, o: ["match", "-l", str(left), str(r), "-o", str(o)],  # -l L R
+            lambda left, r, o: ["match", str(left), "-r", str(r), "-o", str(o)],  # L -r R
+            lambda left, r, o: [
                 "match",
                 "--left",
-                str(l),
+                str(left),
                 str(r),
                 "-o",
                 str(o),
             ],  # --left L R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
-                str(l),
+                str(left),
                 "--right",
                 str(r),
                 "-o",
                 str(o),
             ],  # L --right R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
                 "-l",
-                str(l),
+                str(left),
                 "-r",
                 str(r),
                 "-o",
                 str(o),
             ],  # -l L -r R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
                 "--left",
-                str(l),
+                str(left),
                 "--right",
                 str(r),
                 "-o",
                 str(o),
             ],  # --left L --right R
-            lambda l, r, o: ["match", str(l), str(r), "-o", str(o)],  # L R
+            lambda left, r, o: ["match", str(left), str(r), "-o", str(o)],  # L R
         ],
     )
     def test_core_cli_all_syntax_permutations(
@@ -389,43 +389,43 @@ class TestCLISyntaxPermutationMatrix:
     @pytest.mark.parametrize(
         "syntax_args",
         [
-            lambda l, r, o: ["match", "-l", str(l), str(r), "-o", str(o)],  # -l L R
-            lambda l, r, o: ["match", str(l), "-r", str(r), "-o", str(o)],  # L -r R
-            lambda l, r, o: [
+            lambda left, r, o: ["match", "-l", str(left), str(r), "-o", str(o)],  # -l L R
+            lambda left, r, o: ["match", str(left), "-r", str(r), "-o", str(o)],  # L -r R
+            lambda left, r, o: [
                 "match",
                 "--left",
-                str(l),
+                str(left),
                 str(r),
                 "-o",
                 str(o),
             ],  # --left L R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
-                str(l),
+                str(left),
                 "--right",
                 str(r),
                 "-o",
                 str(o),
             ],  # L --right R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
                 "-l",
-                str(l),
+                str(left),
                 "-r",
                 str(r),
                 "-o",
                 str(o),
             ],  # -l L -r R
-            lambda l, r, o: [
+            lambda left, r, o: [
                 "match",
                 "--left",
-                str(l),
+                str(left),
                 "--right",
                 str(r),
                 "-o",
                 str(o),
             ],  # --left L --right R
-            lambda l, r, o: ["match", str(l), str(r), "-o", str(o)],  # L R
+            lambda left, r, o: ["match", str(left), str(r), "-o", str(o)],  # L R
         ],
     )
     def test_finance_cli_all_syntax_permutations(

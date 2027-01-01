@@ -9,14 +9,17 @@ labels.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import pandas as pd
-from fuzzymatch.normalize import Normalizer
-from fuzzymatch.normalize.legal import DEFAULT_LEGAL_SUFFIXES, strip_legal_suffixes
-from fuzzymatch.normalize.steps import (
+from fuzzymatch import (
+    DEFAULT_LEGAL_SUFFIXES,
+    Normalizer,
     casefold,
     replace_words,
+    strip_legal_suffixes,
     strip_whitespace,
     unicode_normalize,
 )
@@ -31,29 +34,31 @@ __all__ = [
     "validate_lexicon_map",
 ]
 
-DEFAULT_ACCOUNTING_SYNONYMS: dict[str, str] = {
-    # receivables family
-    "debtors": "receivables",
-    "sundry debtors": "trade receivables",
-    "debtor": "receivable",
-    # payables family
-    "creditors": "payables",
-    "sundry creditors": "trade payables",
-    "creditor": "payable",
-    # inventory family
-    "stock in hand": "inventory",
-    "stock": "inventory",
-    "stocks": "inventory",
-    # revenue family
-    "turnover": "revenue",
-    "sales account": "revenue",
-    # expenses / assets misc
-    "p and l": "profit loss",
-    "profit and loss": "profit loss",
-    "capital account": "equity",
-    "fixed assets": "property plant equipment",
-    "prepaid expenses": "prepayments",
-}
+DEFAULT_ACCOUNTING_SYNONYMS: Mapping[str, str] = MappingProxyType(
+    {
+        # receivables family
+        "debtors": "receivables",
+        "sundry debtors": "trade receivables",
+        "debtor": "receivable",
+        # payables family
+        "creditors": "payables",
+        "sundry creditors": "trade payables",
+        "creditor": "payable",
+        # inventory family
+        "stock in hand": "inventory",
+        "stock": "inventory",
+        "stocks": "inventory",
+        # revenue family
+        "turnover": "revenue",
+        "sales account": "revenue",
+        # expenses / assets misc
+        "p and l": "profit loss",
+        "profit and loss": "profit loss",
+        "capital account": "equity",
+        "fixed assets": "property plant equipment",
+        "prepaid expenses": "prepayments",
+    }
+)
 
 
 def accounting_normalizer() -> Normalizer:
@@ -82,28 +87,37 @@ def legal_entity_normalizer() -> Normalizer:
 
 
 def validate_lexicon_map(
-    mapping: dict[str, str],
-    defaults: dict[str, str] | None = None,
+    mapping: Mapping[str, str],
+    defaults: Mapping[str, str] | None = None,
 ) -> None:
-    """Reject lexicon maps that chain or collide with default keys.
+    """Reject lexicon maps that chain (including across defaults) or collide with defaults.
 
     Raises:
-        ValueError: If any value is itself a key in ``mapping`` (chaining),
-            or if a key collides with a *default* mapping's key.
+        ValueError: If any value is itself a key in the combined map (chaining),
+            or if a key collides with a *default* mapping's key with a different value.
     """
-    keys = set(mapping)
-    for src, tgt in mapping.items():
+    norm_mapping = {
+        str(k).strip().casefold(): str(v).strip().casefold() for k, v in mapping.items()
+    }
+    norm_defaults = (
+        {str(k).strip().casefold(): str(v).strip().casefold() for k, v in defaults.items()}
+        if defaults
+        else {}
+    )
+    if norm_defaults:
+        for src, tgt in norm_mapping.items():
+            if src in norm_defaults and norm_defaults[src] != tgt:
+                raise ValueError(f"override {src!r} conflicts with a default mapping")
+    effective = {**norm_defaults, **norm_mapping}
+    keys = set(effective)
+    for src, tgt in effective.items():
         if tgt in keys:
             raise ValueError(f"chain detected: {src!r} -> {tgt!r} is also a key")
-    if defaults:
-        for src, tgt in mapping.items():
-            if src in defaults and defaults[src] != tgt:
-                raise ValueError(f"override {src!r} conflicts with a default mapping")
 
 
 def load_lexicon_overrides(
     path: Path | str,
-    defaults: dict[str, str] | None = None,
+    defaults: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Load approved synonym overrides from a curation CSV.
 

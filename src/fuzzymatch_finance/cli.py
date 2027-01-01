@@ -13,18 +13,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import openpyxl
 import pandas as pd
-from fuzzymatch.blocking.exact import ExactBlock
-from fuzzymatch.blocking.multi_pass import MultiPassBlock
-from fuzzymatch.blocking.sorted_neighborhood import SortedNeighborhood
-from fuzzymatch.clustering.star_cluster import StarClusterer
-from fuzzymatch.normalize.legal import strip_legal_suffixes
-from openpyxl.formatting.rule import ColorScaleRule
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.worksheet.datavalidation import DataValidation
+from fuzzymatch import (
+    ExactBlock,
+    MultiPassBlock,
+    SortedNeighborhood,
+    StarClusterer,
+    strip_legal_suffixes,
+)
 
 from . import __version__
+from .review_xlsx import _sanitize_value, _validate_xlsx_file
+from .review_xlsx import export_review_xlsx as _safe_export_review_xlsx
 from .scoring import (
     _DEFAULT_AMOUNT_CANDIDATES,
     _DEFAULT_DATE_CANDIDATES,
@@ -129,14 +129,7 @@ class FinanceMatchResults:
         return self.matches.copy()
 
     def export_review_xlsx(self, path: str | Path) -> Path:
-        """Export candidate pairs to an Excel sheet with dropdown curation validation."""
-        out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "review"
-
+        """Export candidate pairs via sanitized, manifest-protected review_xlsx writer."""
         review_df = self.review_candidates.copy()
         if review_df.empty:
             review_df = pd.DataFrame(
@@ -157,58 +150,7 @@ class FinanceMatchResults:
                     "explanation",
                 ]
             )
-
-        # Write headers
-        headers = list(review_df.columns)
-        ws.append(headers)
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
-        for col_idx in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-
-        # Write data rows
-        for row in review_df.itertuples(index=False):
-            ws.append(list(row))
-
-        n_rows = len(review_df)
-        ws.freeze_panes = "A2"
-
-        # Setup dropdown DataValidation on 'decision'
-        if "decision" in headers:
-            dec_idx = headers.index("decision") + 1
-            col_letter = ws.cell(row=1, column=dec_idx).column_letter
-            dv = DataValidation(type="list", formula1=_DECISIONS, allow_blank=False)
-            dv.error = "Please select accept, reject, or pending"
-            dv.errorTitle = "Invalid Review Decision"
-            ws.add_data_validation(dv)
-            dv.add(f"{col_letter}2:{col_letter}{max(n_rows + 1, 2)}")
-
-        # Setup color scale on 'fuzzy_score'
-        if "fuzzy_score" in headers and n_rows > 0:
-            score_idx = headers.index("fuzzy_score") + 1
-            col_letter = ws.cell(row=1, column=score_idx).column_letter
-            ws.conditional_formatting.add(
-                f"{col_letter}2:{col_letter}{n_rows + 1}",
-                ColorScaleRule(
-                    start_type="min",
-                    start_color="FFF5F5",
-                    end_type="max",
-                    end_color="B7E1CD",
-                ),
-            )
-
-        # Auto-adjust column widths
-        for col in ws.columns:
-            col_letter = col[0].column_letter
-            max_len = max(len(str(c.value or "")) for c in col)
-            ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
-
-        wb.save(out_path)
-        return out_path
+        return _safe_export_review_xlsx(review_df, output_path=path)
 
 
 def _resolve_column_name(
@@ -272,6 +214,7 @@ def auto_match_finance(
     weights: dict[str, float] | None = None,
     gated: bool = False,
     normalize_legal: bool = True,
+    min_text_score: float = 0.0,
 ) -> FinanceMatchResults:
     """Zero-configuration automated financial entity and transaction reconciliation.
 
@@ -442,6 +385,14 @@ def auto_match_finance(
             primary_date_col: r_val_dt,
         }
         score = scorer.score_record_pair(score_left, score_right)
+        if min_text_score > 0.0 and txt_l and txt_r:
+            t_l = "" if l_val_txt is None or pd.isna(l_val_txt) else str(l_val_txt)
+            t_r = "" if r_val_txt is None or pd.isna(r_val_txt) else str(r_val_txt)
+            if normalize_legal:
+                t_l = strip_legal_suffixes(t_l).strip()
+                t_r = strip_legal_suffixes(t_r).strip()
+            if scorer.rapid_fuzz.token_sort_ratio(t_l, t_r) < min_text_score:
+                score = 0.0
 
         # Amount diff calculation
         amt_diff = None
@@ -533,9 +484,17 @@ def auto_match_finance(
         # Filter out pairs that do not share the same cluster
         valid_cluster_pairs = passing_pairs[passing_pairs["cluster_id"] != "CLU-UNASSIGNED"]
 
-        # Greedy 1-to-1 bipartite match resolution:
-        # Sort by score descending and iteratively select mutually disjoint left and right records
-        sorted_pairs = valid_cluster_pairs.sort_values("score", ascending=False)
+        # Deterministic 1-to-1 bipartite match resolution:
+        # Sort by score descending, then left_id/right_id ascending (stable mergesort)
+        sorted_pairs = valid_cluster_pairs.assign(
+            _tie_l=valid_cluster_pairs["left_id"].astype(str),
+            _tie_r=valid_cluster_pairs["right_id"].astype(str),
+        ).sort_values(
+            by=["score", "_tie_l", "_tie_r"],
+            ascending=[False, True, True],
+            kind="mergesort",
+        )
+        sorted_pairs = sorted_pairs.drop(columns=["_tie_l", "_tie_r"])
         selected_indices: list[Any] = []
         seen_left: set[Any] = set()
         seen_right: set[Any] = set()
@@ -635,6 +594,8 @@ def _load_tabular_data(path_str: str) -> pd.DataFrame:
     if not p.exists():
         raise FileNotFoundError(f"Input file not found: {path_str}")
     suffix = p.suffix.lower()
+    if suffix == ".xlsm":
+        raise ValueError(f"Macro-enabled .xlsm files are not supported: '{path_str}'")
     if suffix in (".csv", ".tsv", ".txt"):
         sep = "\t" if suffix == ".tsv" else ","
         try:
@@ -643,6 +604,8 @@ def _load_tabular_data(path_str: str) -> pd.DataFrame:
             raise ValueError(f"Failed to parse CSV file '{path_str}': {e}") from e
     elif suffix in (".xlsx", ".xls"):
         try:
+            if suffix == ".xlsx":
+                _validate_xlsx_file(p)
             return pd.read_excel(p)
         except Exception as e:
             raise ValueError(f"Failed to parse Excel file '{path_str}': {e}") from e
@@ -784,15 +747,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Score: {row.get('score', 0.0):.3f} | {row.get('left_name', '')} vs {row.get('right_name', '')}\n"
             )
 
-    # Save output matches if requested
+    # Save output matches if requested (formula-injection sanitized)
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_matches = results.matches.copy()
+        safe_matches.columns = pd.Index([_sanitize_value(str(c)) for c in safe_matches.columns])
+        for col in safe_matches.columns:
+            safe_matches[col] = safe_matches[col].map(_sanitize_value)
         suffix = out_path.suffix.lower()
         if suffix in (".xlsx", ".xls"):
-            results.matches.to_excel(out_path, index=False)
+            import openpyxl
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            assert ws is not None
+            for col_idx, h_name in enumerate(safe_matches.columns, start=1):
+                cell = ws.cell(row=1, column=col_idx, value=str(h_name))
+                cell.data_type = "s"
+            for r_idx, row_vals in enumerate(safe_matches.itertuples(index=False), start=2):
+                for col_idx, val in enumerate(row_vals, start=1):
+                    cell = ws.cell(row=r_idx, column=col_idx, value=val)
+                    if isinstance(val, str):
+                        cell.data_type = "s"
+            wb.save(out_path)
         else:
-            results.matches.to_csv(out_path, index=False)
+            safe_matches.to_csv(out_path, index=False)
         sys.stdout.write(f"Saved {len(results.matches)} matched records to: {out_path}\n")
 
     # Save review Excel workbook if requested

@@ -25,7 +25,7 @@ def cohen_kappa(rater_a: list[str], rater_b: list[str]) -> float:
 
     n = len(rater_a)
     categories = sorted(set(rater_a) | set(rater_b))
-    po = sum(1 for a, b in zip(rater_a, rater_b) if a == b) / n
+    po = sum(1 for a, b in zip(rater_a, rater_b, strict=True) if a == b) / n
     pa = {c: rater_a.count(c) / n for c in categories}
     pb = {c: rater_b.count(c) / n for c in categories}
     pe = sum(pa[c] * pb[c] for c in categories)
@@ -52,7 +52,7 @@ def gold_set_report(
         raise ValueError("no overlap between gold set and decisions")
     a = [gold[k] for k in common]
     b = [decisions[k] for k in common]
-    agree_rate = sum(1 for x, y in zip(a, b) if x == y) / len(common)
+    agree_rate = sum(1 for x, y in zip(a, b, strict=True) if x == y) / len(common)
     return {
         "kappa": cohen_kappa(a, b),
         "n": len(common),
