@@ -225,7 +225,7 @@ class TestExcelFormulaInjectionAndManifestIntegrity:
         )
     )
     def test_sanitize_desanitize_bijection_hypothesis(self, text: str) -> None:
-        expected = text.replace("\r\n", "\n")
+        expected = text.replace("\r\n", "\n").replace("\r", "\n")
         assert _desanitize_value(_sanitize_value(text)) == expected
 
     def test_zero_formula_nodes_in_both_exporters_and_csv(self, tmp_path: Path) -> None:

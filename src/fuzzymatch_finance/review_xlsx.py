@@ -202,8 +202,8 @@ def _sanitize_value(val: Any) -> Any:
     """Bijectively neutralize formula-injection prefixes in string values.
 
     Prepending ``'`` whenever ``val.lstrip("'")`` begins with a formula trigger
-    guarantees ``_desanitize_value(_sanitize_value(s)) == s.replace("\\r\\n", "\\n")``
-    for every string ``s``.
+    guarantees ``_desanitize_value(_sanitize_value(s)) == s.replace("\\r\\n", "\\n").replace("\\r", "\\n")``
+    for every string ``s`` (matching XML 1.0 §2.11 line-ending normalization).
     """
     if val is None:
         return None
