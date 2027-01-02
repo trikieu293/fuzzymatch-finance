@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -22,9 +22,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "fuzzymatch>=1.0.0,<2.0.0",
+    "fuzzymatch>=1.1.0,<2.0.0",
     "pandas>=2.0",
+    "numpy>=1.24",
     "openpyxl>=3.1",
+    "defusedxml>=0.7.1",
 ]
 dynamic = ["version"]
 
@@ -45,7 +47,7 @@ dev = [
     "pandas-stubs>=2.0",
     "ruff>=0.16",
     "build>=1.0",
-    "twine>=5.0",
+    "twine>=6.1.0",
     "hypothesis>=6.0",
     "pyyaml>=6.0",
 ]
@@ -62,12 +64,6 @@ version = {attr = "fuzzymatch_finance.__version__"}
 [tool.mypy]
 strict = true
 files = ["src/fuzzymatch_finance"]
-mypy_path = "../fuzzymatch"
-
-[[tool.mypy.overrides]]
-module = "fuzzymatch.*"
-# Consume core's types but let the core repo gate its own internals.
-follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 module = "openpyxl.*"
@@ -76,6 +72,9 @@ ignore_missing_imports = true
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "DTZ", "PERF", "PLW", "RUF"]
 
 [tool.coverage.run]
 source = ["src/fuzzymatch_finance"]

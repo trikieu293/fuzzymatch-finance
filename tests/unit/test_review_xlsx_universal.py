@@ -210,8 +210,8 @@ def test_import_review_xlsx_error_handling(tmp_path: Path) -> None:
     pd.DataFrame({"source_id": ["S1"], "target_id": ["T1"]}).to_excel(
         p_bad, sheet_name="review", index=False
     )
-    with pytest.raises(ValueError, match="missing columns: .*decision"):
-        import_review_xlsx(p_bad)
+    with pytest.raises(ValueError, match=r"missing columns: .*decision"):
+        import_review_xlsx(p_bad, require_manifest=False)
 
     # 4. Missing source ID column
     p_no_src = tmp_path / "no_src.xlsx"
@@ -219,7 +219,7 @@ def test_import_review_xlsx_error_handling(tmp_path: Path) -> None:
         p_no_src, sheet_name="review", index=False
     )
     with pytest.raises(ValueError, match="missing columns"):
-        import_review_xlsx(p_no_src)
+        import_review_xlsx(p_no_src, require_manifest=False)
 
 
 def test_import_review_xlsx_empty_frame_and_all_pending(tmp_path: Path) -> None:
@@ -229,10 +229,10 @@ def test_import_review_xlsx_empty_frame_and_all_pending(tmp_path: Path) -> None:
         p_empty, sheet_name="review", index=False
     )
 
-    dec_dict = import_review_xlsx(p_empty)
+    dec_dict = import_review_xlsx(p_empty, require_manifest=False)
     assert len(dec_dict) == 0
 
-    dec_df = import_review_xlsx(p_empty, as_dataframe=True)
+    dec_df = import_review_xlsx(p_empty, as_dataframe=True, require_manifest=False)
     assert isinstance(dec_df, pd.DataFrame)
     assert dec_df.empty
 
@@ -246,10 +246,10 @@ def test_import_review_xlsx_empty_frame_and_all_pending(tmp_path: Path) -> None:
         }
     ).to_excel(p_pending, sheet_name="review", index=False)
 
-    dec2 = import_review_xlsx(p_pending)
+    dec2 = import_review_xlsx(p_pending, require_manifest=False)
     assert len(dec2) == 0
 
-    dec2_df = import_review_xlsx(p_pending, as_dataframe=True)
+    dec2_df = import_review_xlsx(p_pending, as_dataframe=True, require_manifest=False)
     assert isinstance(dec2_df, pd.DataFrame)
     assert len(dec2_df) == 0
 

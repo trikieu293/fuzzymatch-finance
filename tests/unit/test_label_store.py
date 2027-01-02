@@ -141,7 +141,7 @@ class TestQueries:
 
     def test_timestamp_helpers(self) -> None:
         # Naive datetime
-        naive = datetime(2026, 10, 17, 12, 0, 0)
+        naive = datetime(2026, 10, 17, 12, 0, 0)  # noqa: DTZ001
         iso_str = _isoformat(naive)
         assert "+00:00" in iso_str
 

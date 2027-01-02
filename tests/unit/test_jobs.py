@@ -23,6 +23,7 @@ class _StubMatcher:
         self.scoring_method = "token_sort_ratio"
         self._decisions = decisions if decisions is not None else []
         self.fitted_with: tuple[pd.DataFrame, pd.DataFrame] | None = None
+        self.seen_scoring_fields: list[str] = []
 
     def fit(
         self,
@@ -30,6 +31,7 @@ class _StubMatcher:
         df_right: pd.DataFrame | None = None,
         labels: pd.Series | None = None,
     ) -> _StubMatcher:
+        self.seen_scoring_fields = list(self.scoring_fields)
         self.fitted_with = (df_left, df_right if df_right is not None else df_left)
         return self
 
@@ -254,7 +256,8 @@ def test_fuzzy_scoring_field_default_applied_when_missing():
 
     job.run(_single_unmatched_source(), _two_row_target())
 
-    assert matcher.scoring_fields == ["name"]
+    assert matcher.seen_scoring_fields == ["name"]
+    assert matcher.scoring_fields == []  # caller's matcher is restored, never mutated
 
 
 def test_fuzzy_stage_skipped_when_all_rows_rule_matched():

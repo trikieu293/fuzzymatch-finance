@@ -242,11 +242,14 @@ class TestOpenpyxlReviewExport:
         # Check freeze panes
         assert ws.freeze_panes == "A2"
 
-        # Check header fill
-        for col_idx in range(1, len(expected_headers) + 1):
+        # Check header fill (decision column uses accent blue 2E75B6 from review_xlsx)
+        for col_idx, col_name in enumerate(expected_headers, start=1):
             cell = ws.cell(row=1, column=col_idx)
+            expected_rgb = "002E75B6" if col_name == "decision" else "001F4E79"
+            expected_val = "2E75B6" if col_name == "decision" else "1F4E79"
             assert (
-                cell.fill.start_color.rgb == "001F4E79" or cell.fill.start_color.value == "1F4E79"
+                cell.fill.start_color.rgb == expected_rgb
+                or cell.fill.start_color.value == expected_val
             )
             assert cell.font.bold is True
 

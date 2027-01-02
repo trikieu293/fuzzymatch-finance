@@ -2,13 +2,67 @@
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 if TYPE_CHECKING:
     from .policy import MappingPolicy
+
+_FORMULA_PREFIXES = ("=", "@", "+", "-", "\t", "\r")
+_CTRL_PREFIX_RE = re.compile(r"^[\x00-\x1f\s]+")
+
+
+def _escape_csv_cell(val: Any) -> Any:
+    if not isinstance(val, str):
+        return val
+    norm = val.replace("\r\n", "\n")
+    stripped = norm.lstrip("'")
+    if stripped.startswith(_FORMULA_PREFIXES) or _CTRL_PREFIX_RE.sub("", stripped).startswith(
+        ("=", "@", "+", "-")
+    ):
+        return f"'{norm}"
+    return norm
+
+
+def _unescape_csv_cell(val: Any) -> Any:
+    if isinstance(val, str) and val.startswith("'"):
+        rest = val[1:]
+        stripped = rest.lstrip("'")
+        if stripped.startswith(_FORMULA_PREFIXES) or _CTRL_PREFIX_RE.sub("", stripped).startswith(
+            ("=", "@", "+", "-")
+        ):
+            return rest
+    return val
+
+
+def _atomic_write_text(path: str | Path, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: str | Path) -> None:
+    safe = df.copy()
+    safe.columns = pd.Index([_escape_csv_cell(str(c)) for c in safe.columns])
+    for col in safe.columns:
+        safe[col] = safe[col].map(_escape_csv_cell)
+    _atomic_write_text(path, safe.to_csv(index=False))
 
 
 @dataclass(frozen=True)
@@ -48,13 +102,13 @@ class MappingResult:
     def export_review_queue(
         self,
         policy: MappingPolicy,
-        path: str,
+        path: str | Path,
         exploration_rate: float = 0.10,
         seed: int = 42,
     ) -> pd.DataFrame:
         """Write the prioritized review queue with an exploration slice flagged.
 
-        A deterministic random fraction (``exploration_rate``) of scored rows
+        A deterministic random fraction (``exploration_rate``) of rows
         is flagged ``exploration=True`` so discovery is not bounded by current
         model beliefs. Returns the exported frame.
         """
@@ -69,7 +123,7 @@ class MappingResult:
             if n_explore:
                 flags[rng.choice(n, size=n_explore, replace=False)] = True
         exported["exploration"] = flags
-        exported.to_csv(path, index=False)
+        _atomic_write_csv(exported, path)
         return exported
 
     def approved_mappings_dataframe(self) -> pd.DataFrame:
@@ -88,19 +142,18 @@ class MappingResult:
         """Return the structured JSONL audit log."""
         return self.audit_log
 
-    def to_approved_mappings_csv(self, path: str) -> None:
-        """Write approved mappings to CSV."""
-        self.approved_mappings.to_csv(path, index=False)
+    def to_approved_mappings_csv(self, path: str | Path) -> None:
+        """Write approved mappings to CSV atomically with formula escaping."""
+        _atomic_write_csv(self.approved_mappings, path)
 
-    def to_review_queue_csv(self, path: str) -> None:
-        """Write review queue to CSV."""
-        self.review_queue.to_csv(path, index=False)
+    def to_review_queue_csv(self, path: str | Path) -> None:
+        """Write review queue to CSV atomically with formula escaping."""
+        _atomic_write_csv(self.review_queue, path)
 
-    def to_evidence_csv(self, path: str) -> None:
-        """Write evidence table to CSV."""
-        self.evidence.to_csv(path, index=False)
+    def to_evidence_csv(self, path: str | Path) -> None:
+        """Write evidence table to CSV atomically with formula escaping."""
+        _atomic_write_csv(self.evidence, path)
 
-    def to_audit_jsonl(self, path: str) -> None:
-        """Write audit log to a JSONL file."""
-        with open(path, "w", encoding="utf-8", newline="\n") as fp:
-            fp.write(self.audit_log)
+    def to_audit_jsonl(self, path: str | Path) -> None:
+        """Write audit log to a JSONL file atomically."""
+        _atomic_write_text(path, self.audit_log)

@@ -80,7 +80,8 @@ def test_scenario_dirty_vendor_master_reconciliation() -> Any:
 
     # 3. Form graph and verify StarClusterer resolves components cleanly
     pairs = [
-        (df_erp.iloc[l]["vendor_id"], df_ap.iloc[r]["ap_id"]) for l, r in candidate_index.pairs
+        (df_erp.iloc[left]["vendor_id"], df_ap.iloc[right]["ap_id"])
+        for left, right in candidate_index.pairs
     ]
     # Simple Jaccard/Levenshtein similarity placeholder weights for demonstration
     weights = [0.85] * len(pairs)

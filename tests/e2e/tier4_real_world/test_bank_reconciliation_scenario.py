@@ -39,7 +39,7 @@ def test_scenario_bank_transaction_reconciliation() -> Any:
     )
 
     num_scorer = num_scorer_cls(epsilon=1.0)
-    date_scorer = date_scorer_cls(delta_days=5.0)
+    date_scorer = date_scorer_cls(delta_days=5.0, allow_day_month_swap=True)
 
     # For each true match in ground truth, evaluate the continuous proximity scores
     for bank_id, ledger_id in ground_truth.items():

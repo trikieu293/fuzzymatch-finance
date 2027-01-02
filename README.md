@@ -7,19 +7,19 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 
-Finance and FP&A domain workflow package built on top of [`fuzzymatch`](https://github.com/trikieu293/fuzzymatch) (>=1.0.0,<2.0.0).
+Finance and FP&A domain workflow package built on top of [`fuzzymatch`](https://github.com/trikieu293/fuzzymatch) (>=1.1.0,<2.0.0).
 
 Provides deterministic rule-first mapping, fuzzy fallback with structured evidence, policy-based threshold routing, Excel review workflows, financial identifier integrity checks, and audited active learning loops.
 
 ## Highlights
 
 - **Rule-First Workflow** — evaluates deterministic company and account rules before falling back to probabilistic fuzzy matching.
-- **Financial Identifier Integrity** — ISO 7064 Mod 97-10 (`validate_iban`, `validate_lei`) and Luhn Mod 10 (`validate_cusip`) validators with 100% single-character corruption sensitivity.
-- **Accounting Synonym Lexicons** — built-in default accounting synonyms with runtime overrides and curation loaders that hash into the reproducibility manifest.
-- **Audited Human-in-the-Loop Review** — boundary-prioritized Excel export/import round-trips (`review_xlsx`) with exploration slices for discovering new synonyms.
+- **Financial Identifier Integrity** — ISO 7064 Mod 97-10 (`validate_iban`, `validate_lei`) and Luhn Mod 10 (`validate_cusip`) validators with ASCII-strict format and check-digit validation.
+- **Accounting Synonym Lexicons** — immutable built-in default accounting synonyms with runtime overrides and curation loaders that hash into the reproducibility manifest.
+- **Audited Human-in-the-Loop Review** — boundary-prioritized Excel export/import round-trips (`review_xlsx`) with OWASP formula-injection neutralization, hidden `_manifest` integrity verification, and exploration slices for discovering new synonyms.
 - **Inter-Rater Agreement** — Cohen's kappa evaluation against curated gold standards (`gold_set_report`).
-- **5-Key Reproducibility Manifest** — every run signs an audit manifest containing `config_hash`, `lexicon_hash`, `data_hash`, `code_version`, and `deps_fingerprint`.
-- **Strict Quality Assurance** — 404 tests (unit, adversarial, e2e), `mypy --strict` clean, `ruff` clean, PEP 561 typed (`py.typed`).
+- **Tamper-Evident Reproducibility Manifest & Audit Log** — every run signs a full 256-bit SHA-256 manifest (`config_hash`, `lexicon_hash`, `data_hash`, `code_version`, `deps_fingerprint`, `run_id`, `audit_root_hash`, plus version/row/timestamp metadata) paired with a hash-chained JSONL audit log (`verify_audit_jsonl`).
+- **Strict Quality Assurance** — comprehensive unit, adversarial, and end-to-end test suite, `mypy --strict` clean, `ruff` clean, PEP 561 typed (`py.typed`).
 
 ## Installation
 
@@ -35,7 +35,7 @@ cd fuzzymatch-finance
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.11+ and `fuzzymatch>=1.0.0,<2.0.0`.
+Requires Python 3.11+ and `fuzzymatch>=1.1.0,<2.0.0`.
 
 ## Core Workflow: Rule-First with Fuzzy Fallback
 
@@ -44,7 +44,7 @@ Deterministic Rules → Policy Route → [Auto-Accept | Needs Review | Low Confi
          ↓ (unmatched)
    Fuzzy Fallback → Policy Route → [Auto-Accept | Needs Review | Low Confidence]
          ↓
-  Structured Audit Log (JSONL) + 5-Key Manifest
+  Hash-Chained Audit Log (JSONL) + SHA-256 Reproducibility Manifest
 ```
 
 ### Basic Usage
@@ -90,6 +90,23 @@ job = FinanceMappingJob(
     policy=policy,
     fuzzy_matcher=fuzzy_matcher,
     fuzzy_scoring_field="account_name",
+)
+
+# 4. Prepare source and target DataFrames (local_account & target_account required)
+source_df = pd.DataFrame(
+    {
+        "company_code": ["1000", "1000"],
+        "local_account": ["10010", "20010"],
+        "currency": ["USD", "USD"],
+        "account_name": ["Cash at Bank", "Accounts Payable Trade"],
+    }
+)
+target_df = pd.DataFrame(
+    {
+        "target_account": ["1000-CASH", "2000-AP"],
+        "currency": ["USD", "USD"],
+        "account_name": ["Cash and Equivalents", "Trade Accounts Payable"],
+    }
 )
 
 result = job.run(source_df, target_df)
@@ -142,9 +159,9 @@ Provides high-integrity check-digit validation for critical financial identifier
 
 | Identifier | Standard | Function | Error Detection |
 | :--- | :--- | :--- | :--- |
-| **IBAN** | ISO 13616 / ISO 7064 Mod 97-10 | `validate_iban(iban: str) -> bool` | 100% single-character substitution & transposition |
-| **LEI** | ISO 17442 / ISO 7064 Mod 97-10 | `validate_lei(lei: str) -> bool` | 100% single-character substitution & transposition |
-| **CUSIP** | ANSI X9.6 / Luhn Mod 10 | `validate_cusip(cusip: str) -> bool` | 100% single-digit check-digit error detection |
+| **IBAN** | ISO 13616 / ISO 7064 Mod 97-10 | `validate_iban(iban: str) -> bool` | 100% single-digit / same-class single-letter substitution & same-class adjacent transposition (not arbitrary digit↔letter substitutions or `'1B'↔'B1'`/`'2M'↔'M2'`/`'3X'↔'X3'` transpositions) |
+| **LEI** | ISO 17442 / ISO 7064 Mod 97-10 | `validate_lei(lei: str) -> bool` | 100% single-digit / same-class single-letter substitution & same-class adjacent transposition (not arbitrary digit↔letter substitutions or `'1B'↔'B1'`/`'2M'↔'M2'`/`'3X'↔'X3'` transpositions) |
+| **CUSIP** | ANSI X9.6 / Luhn Mod 10 | `validate_cusip(cusip: str) -> bool` | 100% single-digit (`0-9`) substitution detection (not alphanumeric substitution or all adjacent transpositions) |
 
 ```python
 from fuzzymatch_finance.identifiers import validate_iban, validate_lei, validate_cusip
@@ -162,7 +179,7 @@ from fuzzymatch_finance.label_store import LabeledPairStore, capture_labels
 from fuzzymatch_finance.lexicon import load_lexicon_overrides
 
 # 1. Export prioritized review queue to Excel (with exploration slice)
-export_review_xlsx(result, policy, "review_queue.xlsx", exploration_rate=0.10)
+export_review_xlsx(result, "review_queue.xlsx", policy=policy, exploration_rate=0.10)
 
 # 2. Curators annotate decisions in Excel (accept / reject)
 
@@ -189,16 +206,23 @@ report = gold_set_report(gold_pairs, curator_decisions)
 # {'kappa': 0.88, 'n': 100, 'agree_rate': 0.94}
 ```
 
-## Reproducibility Manifest
+## Reproducibility Manifest & Audit Log
 
-Every `MappingResult` embeds a cryptographic manifest verifying 5 pillars of execution:
+Every `MappingResult` embeds a full 256-bit SHA-256 manifest paired with a hash-chained JSONL audit log (verifiable via `verify_audit_jsonl`):
 ```json
 {
-  "config_hash": "a1b2c3...",
-  "lexicon_hash": "d4e5f6...",
-  "data_hash": "789abc...",
-  "code_version": "1.0.0",
-  "deps_fingerprint": "fuzzymatch==1.0.0|pandas==2.2.3|..."
+  "config_hash": "<sha256-hex>",
+  "lexicon_hash": "<sha256-hex>",
+  "data_hash": "<sha256-hex>",
+  "code_version": "fuzzymatch-finance@1.1.0+fuzzymatch@1.1.0",
+  "deps_fingerprint": "<sha256-hex>",
+  "finance_version": "1.1.0",
+  "fuzzymatch_version": "1.1.0",
+  "timestamp": "2026-11-05T12:00:00+00:00",
+  "rows_source": 100,
+  "rows_target": 250,
+  "run_id": "<uuid-hex>",
+  "audit_root_hash": "<sha256-hex>"
 }
 ```
 
@@ -221,7 +245,7 @@ python -m ruff check src tests
 @software{fuzzymatch_finance2026,
   author = {Tri Kieu},
   title = {fuzzymatch-finance: FP&A & Financial Entity Resolution Workflows},
-  version = {1.0.0},
+  version = {1.1.0},
   year = {2026},
   url = {https://github.com/trikieu293/fuzzymatch-finance}
 }

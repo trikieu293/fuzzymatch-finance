@@ -39,12 +39,33 @@ def test_mapping_rule_scalar_and_dict_matching() -> None:
         target={"target_erp_id": "ERP-999", "target_id": "ERP-999"},
     )
 
-    # Scalar matching
-    assert rule.applies_to("V-100") is True
+    # Scalar matching strictly denied on multi-key rules (entity/company_code isolation)
+    assert rule.applies_to("V-100") is False
     assert rule.applies_to(100) is False
-    assert rule.applies_to("US") is True
-    assert rule.applies_to("4100") is True  # prefix match
+    assert rule.applies_to("US") is False
+    assert rule.applies_to("4100") is False
     assert rule.applies_to("5100") is False
+
+    # Single-key rules allow exact and prefix scalar queries
+    rule_single = MappingRule(
+        rule_id="r1_single",
+        description="Single-key exact",
+        priority=10,
+        condition={"source_vendor_id": "V-100"},
+        target={"target_erp_id": "ERP-999"},
+    )
+    assert rule_single.applies_to("V-100") is True
+    assert rule_single.applies_to("V-999") is False
+
+    rule_prefix = MappingRule(
+        rule_id="r1_prefix",
+        description="Single-key prefix",
+        priority=10,
+        condition={"local_account_prefix": "4"},
+        target={"target_erp_id": "ERP-400"},
+    )
+    assert rule_prefix.applies_to("4100") is True
+    assert rule_prefix.applies_to("5100") is False
 
     # Series matching
     s_match = pd.Series({"source_vendor_id": "V-100", "country": "US", "local_account": "4200"})
