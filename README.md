@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 
-Finance and FP&A domain workflow package built on top of [`fuzzymatch`](https://github.com/trikieu293/fuzzymatch) (>=1.0.0,<2.0.0).
+Finance and FP&A domain workflow package built on top of [`fuzzymatch`](https://github.com/trikieu293/fuzzymatch) (>=1.1.0,<2.0.0).
 
 Provides deterministic rule-first mapping, fuzzy fallback with structured evidence, policy-based threshold routing, Excel review workflows, financial identifier integrity checks, and audited active learning loops.
 
@@ -35,7 +35,7 @@ cd fuzzymatch-finance
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.11+ and `fuzzymatch>=1.0.0,<2.0.0`.
+Requires Python 3.11+ and `fuzzymatch>=1.1.0,<2.0.0`.
 
 ## Core Workflow: Rule-First with Fuzzy Fallback
 
@@ -92,6 +92,23 @@ job = FinanceMappingJob(
     fuzzy_scoring_field="account_name",
 )
 
+# 4. Prepare source and target DataFrames (local_account & target_account required)
+source_df = pd.DataFrame(
+    {
+        "company_code": ["1000", "1000"],
+        "local_account": ["10010", "20010"],
+        "currency": ["USD", "USD"],
+        "account_name": ["Cash at Bank", "Accounts Payable Trade"],
+    }
+)
+target_df = pd.DataFrame(
+    {
+        "target_account": ["1000-CASH", "2000-AP"],
+        "currency": ["USD", "USD"],
+        "account_name": ["Cash and Equivalents", "Trade Accounts Payable"],
+    }
+)
+
 result = job.run(source_df, target_df)
 print("Approved:", len(result.approved_mappings))
 print("Review Queue:", len(result.review_queue))
@@ -142,9 +159,9 @@ Provides high-integrity check-digit validation for critical financial identifier
 
 | Identifier | Standard | Function | Error Detection |
 | :--- | :--- | :--- | :--- |
-| **IBAN** | ISO 13616 / ISO 7064 Mod 97-10 | `validate_iban(iban: str) -> bool` | 100% single-character substitution & transposition |
-| **LEI** | ISO 17442 / ISO 7064 Mod 97-10 | `validate_lei(lei: str) -> bool` | 100% single-character substitution & transposition |
-| **CUSIP** | ANSI X9.6 / Luhn Mod 10 | `validate_cusip(cusip: str) -> bool` | 100% single-character substitution detection (not 100% adjacent transposition) |
+| **IBAN** | ISO 13616 / ISO 7064 Mod 97-10 | `validate_iban(iban: str) -> bool` | 100% single-digit / same-class single-letter substitution & same-class adjacent transposition (not arbitrary digit↔letter substitutions or `'1B'↔'B1'`/`'2M'↔'M2'`/`'3X'↔'X3'` transpositions) |
+| **LEI** | ISO 17442 / ISO 7064 Mod 97-10 | `validate_lei(lei: str) -> bool` | 100% single-digit / same-class single-letter substitution & same-class adjacent transposition (not arbitrary digit↔letter substitutions or `'1B'↔'B1'`/`'2M'↔'M2'`/`'3X'↔'X3'` transpositions) |
+| **CUSIP** | ANSI X9.6 / Luhn Mod 10 | `validate_cusip(cusip: str) -> bool` | 100% single-digit (`0-9`) substitution detection (not alphanumeric substitution or all adjacent transpositions) |
 
 ```python
 from fuzzymatch_finance.identifiers import validate_iban, validate_lei, validate_cusip
@@ -197,10 +214,10 @@ Every `MappingResult` embeds a full 256-bit SHA-256 manifest paired with a hash-
   "config_hash": "<sha256-hex>",
   "lexicon_hash": "<sha256-hex>",
   "data_hash": "<sha256-hex>",
-  "code_version": "fuzzymatch-finance@1.0.0+fuzzymatch@1.0.0",
+  "code_version": "fuzzymatch-finance@1.1.0+fuzzymatch@1.1.0",
   "deps_fingerprint": "<sha256-hex>",
-  "finance_version": "1.0.0",
-  "fuzzymatch_version": "1.0.0",
+  "finance_version": "1.1.0",
+  "fuzzymatch_version": "1.1.0",
   "timestamp": "2026-11-05T12:00:00+00:00",
   "rows_source": 100,
   "rows_target": 250,
@@ -228,7 +245,7 @@ python -m ruff check src tests
 @software{fuzzymatch_finance2026,
   author = {Tri Kieu},
   title = {fuzzymatch-finance: FP&A & Financial Entity Resolution Workflows},
-  version = {1.0.0},
+  version = {1.1.0},
   year = {2026},
   url = {https://github.com/trikieu293/fuzzymatch-finance}
 }

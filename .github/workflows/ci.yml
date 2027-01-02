@@ -21,9 +21,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
+          cache-dependency-path: fuzzymatch-finance/pyproject.toml
+      - run: pip install "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
       - working-directory: fuzzymatch-finance
         run: ruff check src tests
+      - working-directory: fuzzymatch-finance
+        run: ruff format --check src tests
 
   typecheck:
     runs-on: ubuntu-latest
@@ -40,7 +43,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
+          cache-dependency-path: fuzzymatch-finance/pyproject.toml
+      - run: pip install "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
       - working-directory: fuzzymatch-finance
         run: mypy
 
@@ -65,9 +69,33 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: fuzzymatch-finance/pyproject.toml
-      - run: pip install -e "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
+      - run: pip install "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
       - working-directory: fuzzymatch-finance
         run: pytest tests/unit tests/adversarial tests/e2e --cov=src/fuzzymatch_finance --cov-report=term-missing --cov-fail-under=95
+
+  test-pandas-compat:
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas-spec: ["pandas>=2.2,<3", "pandas>=3.0"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: fuzzymatch-finance
+      - uses: actions/checkout@v4
+        with:
+          repository: trikieu293/fuzzymatch
+          ref: master
+          path: fuzzymatch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: fuzzymatch-finance/pyproject.toml
+      - run: pip install "${{ matrix.pandas-spec }}" "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
+      - working-directory: fuzzymatch-finance
+        run: pytest tests/unit tests/adversarial
 
   package:
     runs-on: ubuntu-latest
@@ -84,9 +112,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
+          cache-dependency-path: fuzzymatch-finance/pyproject.toml
+      - run: pip install "./fuzzymatch" -e "./fuzzymatch-finance[dev]"
       - working-directory: fuzzymatch-finance
         run: python -m build
       - working-directory: fuzzymatch-finance
         run: twine check --strict dist/*
+      - name: Cleanroom wheel smoke test
+        shell: bash
+        run: |
+          python -m venv /tmp/fin_clean
+          /tmp/fin_clean/bin/pip install "./fuzzymatch" "fuzzymatch-finance/dist/fuzzymatch_finance-"*.whl mypy pandas-stubs
+          /tmp/fin_clean/bin/python -c "import fuzzymatch_finance; print(fuzzymatch_finance.__version__)"
+          /tmp/fin_clean/bin/fuzzymatch-finance --version
+          /tmp/fin_clean/bin/python -c "import pathlib; pathlib.Path('/tmp/fin_cons.py').write_text('import fuzzymatch_finance as ff\n_ = ff.__version__\n')"
+          /tmp/fin_clean/bin/mypy --strict /tmp/fin_cons.py
 

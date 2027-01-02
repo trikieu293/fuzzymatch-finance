@@ -334,10 +334,24 @@ class TestScalarAndSeriesMatching:
         )
         ruleset = MappingRuleSet([rule])
 
-        # Scalar matching directly on condition values
-        assert ruleset.match("V-999") == "ERP-VEND-999"
-        assert ruleset.match("DE") == "ERP-VEND-999"
+        # Multi-key rule strictly denies scalar queries (entity/country isolation)
+        assert ruleset.match("V-999") is None
+        assert ruleset.match("DE") is None
         assert ruleset.match("NONEXISTENT") is None
+
+        # Single-key rule supports scalar match
+        single_rs = MappingRuleSet(
+            [
+                MappingRule(
+                    rule_id="vend_rule_single",
+                    description="Single-key vendor rule",
+                    priority=10,
+                    condition={"vendor_id": "V-999"},
+                    target={"target_vendor_id": "ERP-VEND-999"},
+                )
+            ]
+        )
+        assert single_rs.match("V-999") == "ERP-VEND-999"
 
         # Series matching with exact condition subset
         row_full = pd.Series(

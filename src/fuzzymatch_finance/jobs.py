@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 import uuid
 from collections.abc import Hashable
@@ -21,7 +22,7 @@ from .lexicon import DEFAULT_ACCOUNTING_SYNONYMS, validate_lexicon_map
 from .logging import AuditEvent, AuditLog
 from .policy import MappingPolicy
 from .results import MappingResult
-from .rules import MappingRuleSet
+from .rules import MappingRuleSet, _is_missing_or_placeholder
 
 _TRACKED_PACKAGES = (
     "fuzzymatch-finance",
@@ -108,14 +109,21 @@ class FinanceMappingJob:
         source: pd.DataFrame,
         target: pd.DataFrame,
         reference_scores: list[float] | None = None,
+        *,
+        hmac_key: bytes | None = None,
     ) -> MappingResult:
         """Execute the rule-first mapping workflow.
 
         Args:
-            source: Source finance records to map.
-            target: Target finance records to match against (must have unique index).
+            source: Source finance records to map (must have unique index;
+                ``local_account`` is used for unmatched-row routing and fuzzy
+                fallback, and missing/placeholder ``local_account`` values route
+                to ``review_queue`` with ``reason_codes=["missing_source_account"]``).
+            target: Target finance records to match against (must have unique
+                index and contain ``target_account`` when fuzzy fallback runs).
             reference_scores: Optional score sample from a previous good run;
                 when provided, a PSI drift check is appended to the audit log.
+            hmac_key: Optional HMAC-SHA256 signing key for the JSONL audit chain.
 
         Returns:
             MappingResult with approved mappings, review queue, evidence for
@@ -124,8 +132,14 @@ class FinanceMappingJob:
         """
         if self.fuzzy_matcher is not None and self.fuzzy_matcher.link_type != "link":
             raise ValueError("fuzzy_matcher must be configured with link_type='link'")
+        if not source.index.is_unique:
+            raise ValueError("source DataFrame must have a unique index")
         if not target.index.is_unique:
             raise ValueError("target DataFrame must have a unique index")
+
+        # Snapshot static config BEFORE matcher.fit() so config_hash is strictly
+        # invariant to input data (never hashes EM-fitted m_/u_/weights_/lambda_).
+        static_matcher_config = self._matcher_config_snapshot()
 
         run_id = uuid.uuid4().hex
         approved_rows: list[dict[str, object]] = []
@@ -136,7 +150,8 @@ class FinanceMappingJob:
         unmatched: list[tuple[Hashable, str, object]] = []
 
         for label, row in source.iterrows():
-            company_code = row.get("company_code") if "company_code" in row else None
+            raw_cc = row.get("company_code") if "company_code" in row else None
+            company_code = None if _is_missing_or_placeholder(raw_cc) else raw_cc
             rule_result = self.rule_set.apply(row)
             if rule_result.matched and rule_result.target is not None:
                 approved_row: dict[str, object] = {
@@ -159,7 +174,7 @@ class FinanceMappingJob:
                 events.append(AuditEvent(event_type="rule_mapping_applied", payload=payload))
                 continue
 
-            if rule_result.decision_status == "rule_conflict":
+            if rule_result.decision_status in ("rule_conflict", "rule_denied"):
                 review_row: dict[str, object] = {
                     "source_local_account": row.get("local_account"),
                     "decision_status": "needs_review",
@@ -179,7 +194,28 @@ class FinanceMappingJob:
                 )
                 continue
 
-            unmatched.append((label, str(row.get("local_account")), company_code))
+            raw_local = row.get("local_account")
+            if _is_missing_or_placeholder(raw_local):
+                miss_row: dict[str, object] = {
+                    "source_local_account": None,
+                    "decision_status": "needs_review",
+                    "reason_codes": ["missing_source_account"],
+                }
+                miss_payload: dict[str, Any] = {
+                    "source_local_account": None,
+                    "decision_status": "needs_review",
+                    "reason_codes": ["missing_source_account"],
+                }
+                if company_code is not None:
+                    miss_row["company_code"] = company_code
+                    miss_payload["company_code"] = company_code
+                review_rows.append(miss_row)
+                events.append(
+                    AuditEvent(event_type="review_queue_item_created", payload=miss_payload)
+                )
+                continue
+
+            unmatched.append((label, str(raw_local), company_code))
 
         if self.fuzzy_matcher is not None and unmatched:
             fuzzy_approved, fuzzy_review, fuzzy_evidence, fuzzy_events = self._run_fuzzy_fallback(
@@ -217,7 +253,9 @@ class FinanceMappingJob:
                     AuditEvent(
                         event_type="score_drift_check",
                         payload={
+                            "status": drift["status"],
                             "psi": drift["psi"],
+                            "js_divergence": drift["js_divergence"],
                             "warning": drift["warning"],
                             "n_current": len(fuzzy_scores),
                             "n_reference": len(reference_scores),
@@ -225,10 +263,31 @@ class FinanceMappingJob:
                     )
                 )
 
+        manifest = self._manifest(
+            source,
+            target,
+            run_id=run_id,
+            audit_root_hash=None,
+            matcher_config=static_matcher_config,
+        )
+        events.insert(
+            0,
+            AuditEvent(
+                event_type="run_manifest_recorded",
+                payload={
+                    "config_hash": manifest["config_hash"],
+                    "lexicon_hash": manifest["lexicon_hash"],
+                    "data_hash": manifest["data_hash"],
+                    "deps_fingerprint": manifest["deps_fingerprint"],
+                    "rows_source": manifest["rows_source"],
+                    "rows_target": manifest["rows_target"],
+                },
+            ),
+        )
         audit_log_obj = AuditLog(events)
-        audit_log = audit_log_obj.to_jsonl(run_id=run_id)
-        audit_root_hash = audit_log_obj.root_hash(run_id=run_id)
-        manifest = self._manifest(source, target, run_id=run_id, audit_root_hash=audit_root_hash)
+        audit_log = audit_log_obj.to_jsonl(run_id=run_id, hmac_key=hmac_key)
+        audit_root_hash = audit_log_obj.root_hash(run_id=run_id, hmac_key=hmac_key)
+        manifest["audit_root_hash"] = audit_root_hash
         return MappingResult(
             approved_mappings=pd.DataFrame(approved_rows),
             review_queue=pd.DataFrame(review_rows),
@@ -241,25 +300,18 @@ class FinanceMappingJob:
         matcher = self.fuzzy_matcher
         if matcher is None:
             return {"type": None}
+        cfg_fn = getattr(matcher, "pipeline_config", None)
+        if callable(cfg_fn):
+            return {
+                "type": type(matcher).__name__,
+                "pipeline": cfg_fn().to_dict(),
+            }
         snap: dict[str, Any] = {"type": type(matcher).__name__}
-        pipeline_cfg_fn = getattr(matcher, "pipeline_config", None)
-        if callable(pipeline_cfg_fn):
-            snap["pipeline"] = pipeline_cfg_fn().to_dict()
-        for attr in ("blocking_backend", "term_frequency", "scoring_method", "scoring_methods"):
+        for attr in ("scoring_method", "scoring_methods", "blocking_backend", "term_frequency"):
             if hasattr(matcher, attr):
                 snap[attr] = getattr(matcher, attr)
         if hasattr(matcher, "scoring_fields"):
             snap["scoring_fields"] = list(matcher.scoring_fields)
-        blocker = getattr(matcher, "blocking", None)
-        if blocker is not None:
-            for attr in ("fields", "window", "threshold", "num_perm", "shingle_size", "budget_cap"):
-                if hasattr(blocker, attr):
-                    snap[f"blocker_{attr}"] = getattr(blocker, attr)
-        clf = getattr(matcher, "classifier", None)
-        if clf is not None:
-            for attr in ("match_thresh", "possible_lower", "lambda_", "m_", "u_", "weights_"):
-                if hasattr(clf, attr):
-                    snap[f"classifier_{attr}"] = getattr(clf, attr)
         return snap
 
     def _manifest(
@@ -269,12 +321,14 @@ class FinanceMappingJob:
         *,
         run_id: str | None = None,
         audit_root_hash: str | None = None,
+        matcher_config: dict[str, Any] | None = None,
     ) -> dict[str, object]:
         """Full 256-bit reproducibility manifest covering all behavior-affecting inputs."""
         config_blob = json.dumps(
             {
                 "rules": [
-                    (r.rule_id, r.priority, r.condition, r.target) for r in self.rule_set.rules
+                    (r.rule_id, r.priority, r.action, r.condition, r.target)
+                    for r in (*self.rule_set.rules, *self.rule_set.deny_rules)
                 ],
                 "policy": {
                     "auto_accept_threshold": self.policy.auto_accept_threshold,
@@ -284,7 +338,9 @@ class FinanceMappingJob:
                 },
                 "fuzzy_scoring_field": self.fuzzy_scoring_field,
                 "use_default_lexicon": self.use_default_lexicon,
-                "matcher": self._matcher_config_snapshot(),
+                "matcher": matcher_config
+                if matcher_config is not None
+                else self._matcher_config_snapshot(),
             },
             sort_keys=True,
             default=str,
@@ -339,24 +395,33 @@ class FinanceMappingJob:
         Returns four lists: approved rows, review rows, evidence rows, and
         audit events produced by the fuzzy stage.
         """
-        if not matcher.scoring_fields:
-            matcher.scoring_fields = [self.fuzzy_scoring_field]
+        if "target_account" not in target.columns:
+            raise ValueError(
+                f"target DataFrame must contain 'target_account' column; found {list(target.columns)}"
+            )
+        # Do not mutate caller's matcher.scoring_fields permanently
+        orig_scoring_fields = list(matcher.scoring_fields)
+        active_fields = orig_scoring_fields or [self.fuzzy_scoring_field]
+        matcher.scoring_fields = active_fields
+        try:
+            candidates = source.loc[[label for label, _, _ in unmatched]].reset_index(drop=True)
+            target_work = target.copy()
 
-        candidates = source.loc[[label for label, _, _ in unmatched]].reset_index(drop=True)
-        target_work = target.copy()
+            effective_lexicon = self._effective_lexicon()
+            if effective_lexicon:
+                synonym_step = replace_words(effective_lexicon)
+                candidates = candidates.copy()
+                for field in active_fields:
+                    if field in candidates.columns:
+                        candidates[field] = synonym_step(candidates[field].astype(str))
+                    if field in target_work.columns:
+                        target_work[field] = synonym_step(target_work[field].astype(str))
 
-        effective_lexicon = self._effective_lexicon()
-        if effective_lexicon:
-            synonym_step = replace_words(effective_lexicon)
-            candidates = candidates.copy()
-            for field in matcher.scoring_fields:
-                if field in candidates.columns:
-                    candidates[field] = synonym_step(candidates[field].astype(str))
-                if field in target_work.columns:
-                    target_work[field] = synonym_step(target_work[field].astype(str))
+            matcher.fit(candidates, target_work)
+            decisions = matcher.decisions()
+        finally:
+            matcher.scoring_fields = orig_scoring_fields
 
-        matcher.fit(candidates, target_work)
-        decisions = matcher.decisions()
         n_corpus_candidates = len(decisions)
 
         target_accounts: dict[object, str] = {
@@ -376,7 +441,14 @@ class FinanceMappingJob:
 
         best_by_left: dict[object, MatchDecision] = {}
         second_best_by_left: dict[object, float | None] = {}
+        non_finite_left: set[object] = set()
         for left_key, cand_list in by_left.items():
+            # Fail closed on non-finite competitor scores before sorting (avoids NaN Timsort bug)
+            if any(not math.isfinite(item[0]) for item in cand_list):
+                non_finite_left.add(left_key)
+                best_by_left[left_key] = cand_list[0][3]
+                second_best_by_left[left_key] = None
+                continue
             # Deterministic order independent of row order: score desc, target_account asc, label asc
             cand_list.sort(key=lambda item: (-item[0], item[1], item[2]))
             best_by_left[left_key] = cand_list[0][3]
@@ -388,7 +460,7 @@ class FinanceMappingJob:
         events: list[AuditEvent] = []
 
         for offset in range(len(candidates)):
-            _, source_account, company_code = unmatched[offset]
+            source_label, source_account, company_code = unmatched[offset]
             candidate_decision = best_by_left.get(offset)
 
             if candidate_decision is None:
@@ -411,20 +483,30 @@ class FinanceMappingJob:
 
             target_account = target_accounts[candidate_decision.right_id]
             score_f = float(candidate_decision.score)
-            band = self.policy.classify_score(score_f)
-            band, guard_reasons = self.policy.route(
-                score=score_f,
-                band=band,
-                n_candidates=n_corpus_candidates,
-                max_score=score_f,
-                second_best_score=second_best_by_left.get(offset),
-            )
+            source_row = cast(pd.Series, source.loc[cast(Any, source_label)])
+            deny_rule = self.rule_set.is_denied(source_row, target_account)
+            guard_reasons: list[str] | None
+            if offset in non_finite_left:
+                band = "needs_review"
+                guard_reasons = ["non_finite_competitor_score"]
+            elif deny_rule is not None:
+                band = "needs_review"
+                guard_reasons = ["denied_by_mapping_rule", deny_rule.rule_id]
+            else:
+                band = self.policy.classify_score(score_f)
+                band, guard_reasons = self.policy.route(
+                    score=score_f,
+                    band=band,
+                    n_candidates=n_corpus_candidates,
+                    max_score=score_f,
+                    second_best_score=second_best_by_left.get(offset),
+                )
             threshold_band = candidate_decision.explanation.threshold_band
 
             ev_row: dict[str, object] = {
                 "source_local_account": source_account,
                 "target_account": target_account,
-                "fuzzy_score": score_f,
+                "fuzzy_score": score_f if math.isfinite(score_f) else None,
                 "threshold_band": threshold_band,
                 "policy_status": band,
                 "scoring_method": matcher.scoring_method,
@@ -463,13 +545,13 @@ class FinanceMappingJob:
                     "source_local_account": source_account,
                     "decision_status": "needs_review",
                     "reason_codes": all_reasons,
-                    "fuzzy_score": score_f,
+                    "fuzzy_score": score_f if math.isfinite(score_f) else None,
                     "suggested_target": target_account,
                 }
                 rev_payload: dict[str, Any] = {
                     "source_local_account": source_account,
                     "target_account": target_account,
-                    "fuzzy_score": score_f,
+                    "fuzzy_score": score_f if math.isfinite(score_f) else None,
                     "policy_status": band,
                     "reason_codes": all_reasons,
                 }

@@ -132,7 +132,10 @@ def validate_iban(iban: str) -> bool:
     Enforces ASCII-only characters, country-specific length, check-digit range
     (02..98), and Mod 97-10 checksum.
     """
-    clean = iban.replace(" ", "").replace("-", "").upper()
+    raw = iban.replace(" ", "").replace("-", "")
+    if not raw.isascii():
+        return False
+    clean = raw.upper()
     if not _IBAN_REGEX.match(clean):
         return False
     expected_len = _IBAN_COUNTRY_LENGTHS.get(clean[:2])
@@ -151,7 +154,10 @@ def validate_lei(lei: str) -> bool:
 
     Enforces ASCII-only 20-character structure with check digits in 02..98.
     """
-    clean = lei.strip().upper()
+    raw = lei.strip()
+    if not raw.isascii():
+        return False
+    clean = raw.upper()
     if not _LEI_REGEX.match(clean):
         return False
     check_digits = int(clean[18:20])
@@ -166,7 +172,10 @@ def validate_cusip(cusip: str) -> bool:
     Enforces ASCII-only characters; detects 100% of single-digit (0-9) check-digit
     and numeric substitution errors.
     """
-    clean = cusip.strip().upper()
+    raw = cusip.strip()
+    if not raw.isascii():
+        return False
+    clean = raw.upper()
     if not _CUSIP_REGEX.match(clean):
         return False
 

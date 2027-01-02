@@ -7,7 +7,9 @@ financial summary metrics, and Excel curation export.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,7 @@ from fuzzymatch import (
 )
 
 from . import __version__
-from .review_xlsx import _sanitize_value, _validate_xlsx_file
+from .review_xlsx import _UNSUPPORTED_EXCEL_SUFFIXES, _sanitize_value, _validate_xlsx_file
 from .review_xlsx import export_review_xlsx as _safe_export_review_xlsx
 from .scoring import (
     _DEFAULT_AMOUNT_CANDIDATES,
@@ -594,18 +596,17 @@ def _load_tabular_data(path_str: str) -> pd.DataFrame:
     if not p.exists():
         raise FileNotFoundError(f"Input file not found: {path_str}")
     suffix = p.suffix.lower()
-    if suffix == ".xlsm":
-        raise ValueError(f"Macro-enabled .xlsm files are not supported: '{path_str}'")
+    if suffix in _UNSUPPORTED_EXCEL_SUFFIXES:
+        raise ValueError(f"Unsupported or macro-enabled Excel format '{suffix}': '{path_str}'")
     if suffix in (".csv", ".tsv", ".txt"):
         sep = "\t" if suffix == ".tsv" else ","
         try:
             return pd.read_csv(p, sep=sep)
         except Exception as e:
             raise ValueError(f"Failed to parse CSV file '{path_str}': {e}") from e
-    elif suffix in (".xlsx", ".xls"):
+    elif suffix == ".xlsx":
         try:
-            if suffix == ".xlsx":
-                _validate_xlsx_file(p)
+            _validate_xlsx_file(p)
             return pd.read_excel(p)
         except Exception as e:
             raise ValueError(f"Failed to parse Excel file '{path_str}': {e}") from e
@@ -756,28 +757,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         for col in safe_matches.columns:
             safe_matches[col] = safe_matches[col].map(_sanitize_value)
         suffix = out_path.suffix.lower()
-        if suffix in (".xlsx", ".xls"):
-            import openpyxl
+        try:
+            if suffix in _UNSUPPORTED_EXCEL_SUFFIXES:
+                raise ValueError(f"Unsupported Excel output format '{suffix}': '{out_path}'")
+            if suffix == ".xlsx":
+                import openpyxl
 
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            assert ws is not None
-            for col_idx, h_name in enumerate(safe_matches.columns, start=1):
-                cell = ws.cell(row=1, column=col_idx, value=str(h_name))
-                cell.data_type = "s"
-            for r_idx, row_vals in enumerate(safe_matches.itertuples(index=False), start=2):
-                for col_idx, val in enumerate(row_vals, start=1):
-                    cell = ws.cell(row=r_idx, column=col_idx, value=val)
-                    if isinstance(val, str):
-                        cell.data_type = "s"
-            wb.save(out_path)
-        else:
-            safe_matches.to_csv(out_path, index=False)
+                wb = openpyxl.Workbook()
+                ws = wb.active
+                assert ws is not None
+                for col_idx, h_name in enumerate(safe_matches.columns, start=1):
+                    cell = ws.cell(row=1, column=col_idx, value=str(h_name))
+                    cell.data_type = "s"
+                for r_idx, row_vals in enumerate(safe_matches.itertuples(index=False), start=2):
+                    for col_idx, val in enumerate(row_vals, start=1):
+                        cell = ws.cell(row=r_idx, column=col_idx, value=val)
+                        if isinstance(val, str):
+                            cell.data_type = "s"
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".xlsx"
+                )
+                os.close(fd)
+                try:
+                    wb.save(tmp_name)
+                    os.replace(tmp_name, out_path)
+                except Exception:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                    raise
+            else:
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp"
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fp:
+                        safe_matches.to_csv(fp, index=False)
+                        fp.flush()
+                        os.fsync(fp.fileno())
+                    os.replace(tmp_name, out_path)
+                except Exception:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                    raise
+        except (ValueError, OSError, RuntimeError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
         sys.stdout.write(f"Saved {len(results.matches)} matched records to: {out_path}\n")
 
     # Save review Excel workbook if requested
     if args.review_output:
-        rev_path = results.export_review_xlsx(args.review_output)
+        try:
+            rev_path = results.export_review_xlsx(args.review_output)
+        except (ValueError, OSError, RuntimeError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
         sys.stdout.write(
             f"Exported review sheet with {len(results.review_candidates)} candidate pairs to: {rev_path}\n"
         )

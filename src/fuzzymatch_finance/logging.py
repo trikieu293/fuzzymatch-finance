@@ -5,14 +5,35 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
 _GENESIS_HASH = "0" * 64
+_RESERVED_KEYS = frozenset(
+    {"seq", "event_type", "prev_hash", "event_hash", "hmac_signed", "run_id"}
+)
+
+
+def _sanitize_json_obj(obj: Any) -> Any:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"Audit log payload must not contain non-finite float: {obj!r}")
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
 
 
 def _canonical_json(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+    return json.dumps(
+        _sanitize_json_obj(obj), sort_keys=True, separators=(",", ":"), allow_nan=False, default=str
+    )
+
+
+def _validate_hmac_key(hmac_key: bytes | None) -> None:
+    if hmac_key is not None and len(hmac_key) == 0:
+        raise ValueError("hmac_key must not be empty")
 
 
 def _digest(prev_hash: str, record: dict[str, Any], hmac_key: bytes | None) -> str:
@@ -29,6 +50,13 @@ class AuditEvent:
     event_type: str
     payload: dict[str, Any]
 
+    def __post_init__(self) -> None:
+        overlap = _RESERVED_KEYS.intersection(self.payload)
+        if overlap:
+            raise ValueError(
+                f"AuditEvent payload contains reserved envelope key(s): {sorted(overlap)}"
+            )
+
 
 @dataclass(frozen=True)
 class AuditLog:
@@ -42,13 +70,14 @@ class AuditLog:
         hmac_key: bytes | None = None,
         run_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
+        _validate_hmac_key(hmac_key)
         records: list[dict[str, Any]] = []
         prev_hash = _GENESIS_HASH
         for seq, event in enumerate(self.events):
             base: dict[str, Any] = {
+                **event.payload,
                 "seq": seq,
                 "event_type": event.event_type,
-                **event.payload,
             }
             if run_id is not None:
                 base["run_id"] = run_id
@@ -82,7 +111,10 @@ class AuditLog:
     ) -> str:
         """Return one hash-chained JSON line per event, trailing newline."""
         records, _ = self._chained_records(hmac_key=hmac_key, run_id=run_id)
-        return "".join(json.dumps(rec, sort_keys=True, default=str) + "\n" for rec in records)
+        return "".join(
+            json.dumps(_sanitize_json_obj(rec), sort_keys=True, allow_nan=False, default=str) + "\n"
+            for rec in records
+        )
 
 
 def verify_audit_jsonl(
@@ -93,29 +125,43 @@ def verify_audit_jsonl(
 ) -> bool:
     """Verify hash-chain integrity of a serialized JSONL audit log.
 
-    Returns True iff every line parses as JSON, sequence numbers are contiguous
-    starting at 0, every ``prev_hash`` links to the prior ``event_hash`` (from
+    Returns True iff every line parses as strict RFC 8259 JSON, sequence
+    numbers are contiguous ints starting at 0, signing mode matches
+    ``hmac_key``, every ``prev_hash`` links to the prior ``event_hash`` (from
     the 64-zero genesis hash), every recomputed digest matches, and (when
     provided) the terminal digest equals ``expected_root_hash``.
     """
+    _validate_hmac_key(hmac_key)
     lines = [line for line in jsonl_text.splitlines() if line.strip()]
     prev_hash = _GENESIS_HASH
     for expected_seq, line in enumerate(lines):
         try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
+            rec = json.loads(
+                line,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC JSON: {c}")),
+            )
+        except (json.JSONDecodeError, ValueError):
             return False
         if not isinstance(rec, dict):
             return False
-        if rec.get("seq") != expected_seq:
+        seq = rec.get("seq")
+        if type(seq) is not int or seq != expected_seq:
             return False
         if rec.get("prev_hash") != prev_hash:
+            return False
+        if hmac_key is not None:
+            if rec.get("hmac_signed") is not True:
+                return False
+        elif "hmac_signed" in rec:
             return False
         recorded_hash = rec.get("event_hash")
         if not isinstance(recorded_hash, str):
             return False
         base = {k: v for k, v in rec.items() if k not in ("prev_hash", "event_hash", "hmac_signed")}
-        computed = _digest(prev_hash, base, hmac_key)
+        try:
+            computed = _digest(prev_hash, base, hmac_key)
+        except ValueError:
+            return False
         if not hmac.compare_digest(recorded_hash, computed):
             return False
         prev_hash = recorded_hash

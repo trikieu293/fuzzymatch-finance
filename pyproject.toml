@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -22,7 +22,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "fuzzymatch>=1.0.0,<2.0.0",
+    "fuzzymatch>=1.1.0,<2.0.0",
     "pandas>=2.0",
     "numpy>=1.24",
     "openpyxl>=3.1",
@@ -47,7 +47,7 @@ dev = [
     "pandas-stubs>=2.0",
     "ruff>=0.16",
     "build>=1.0",
-    "twine>=5.0",
+    "twine>=6.1.0",
     "hypothesis>=6.0",
     "pyyaml>=6.0",
 ]

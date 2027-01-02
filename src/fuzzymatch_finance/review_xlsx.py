@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
+import os
 import re
+import tempfile
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import numpy as np
+import openpyxl
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.formatting.rule import ColorScaleRule
@@ -34,27 +38,92 @@ _MANIFEST_SHEET = "_manifest"
 _INJECTION_PREFIXES = ("=", "@", "+", "-", "\t", "\r")
 _LEADING_WS_TRIGGERS = ("=", "@", "+", "-")
 _DROPDOWN_RE = re.compile(r'^"[A-Za-z0-9_,\- ]+"$')
+_CTRL_PREFIX_RE = re.compile(r"^[\x00-\x1f\s]+")
 _MAX_XLSX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+_MAX_XLSX_ENTRIES = 2_000
+_MAX_XLSX_COMPRESSION_RATIO = 100.0
+_UNSUPPORTED_EXCEL_SUFFIXES = frozenset({".xlsm", ".xltm", ".xlam", ".xlsb", ".xls"})
+_MACRO_MEMBER_MARKERS = ("vbaproject", "macrosheet", ".bin")
+_PROTECTED_SHADOW_COLS = frozenset(
+    {
+        "source_id",
+        "source_local_account",
+        "local_account",
+        "source_vendor_id",
+        "source_customer_id",
+        "left_id",
+        "source_key",
+        "target_id",
+        "target_erp_id",
+        "target_account",
+        "suggested_target",
+        "right_id",
+        "company_code",
+        "fuzzy_score",
+        "status",
+        "action",
+    }
+)
 
 
 def _is_formula_trigger(text: str) -> bool:
-    return text.startswith(_INJECTION_PREFIXES) or text.lstrip(" \t\r\n").startswith(
+    return text.startswith(_INJECTION_PREFIXES) or _CTRL_PREFIX_RE.sub("", text).startswith(
         _LEADING_WS_TRIGGERS
     )
 
 
-def _validate_xlsx_file(path: Path, max_bytes: int = _MAX_XLSX_UNCOMPRESSED_BYTES) -> None:
-    if path.suffix.lower() == ".xlsm":
-        raise ValueError(f"Macro-enabled .xlsm files are not supported: {path}")
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            total = sum(info.file_size for info in zf.infolist())
-    except zipfile.BadZipFile as exc:
-        raise ValueError(f"Invalid .xlsx archive: {path}") from exc
-    if total > max_bytes:
+def _validate_xlsx_file(
+    source: Path | bytes,
+    max_bytes: int = _MAX_XLSX_UNCOMPRESSED_BYTES,
+    *,
+    suffix: str | None = None,
+) -> None:
+    if isinstance(source, Path):
+        resolved_suffix = (suffix if suffix is not None else source.suffix).lower()
+        label = str(source)
+        zip_input: Path | io.BytesIO = source
+    else:
+        resolved_suffix = (suffix or "").lower()
+        label = "<bytes>"
+        zip_input = io.BytesIO(source)
+
+    if resolved_suffix in _UNSUPPORTED_EXCEL_SUFFIXES:
+        raise ValueError(f"Unsupported or macro-enabled Excel format '{resolved_suffix}': {label}")
+    if not getattr(openpyxl, "DEFUSEDXML", False):
         raise ValueError(
-            f"Excel archive uncompressed size ({total} bytes) exceeds limit ({max_bytes})"
+            "Safe .xlsx parsing requires 'defusedxml' enabled in openpyxl "
+            "(ensure defusedxml is installed and OPENPYXL_DEFUSEDXML is not False)."
         )
+    try:
+        with zipfile.ZipFile(zip_input, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_XLSX_ENTRIES:
+                raise ValueError(
+                    f"Excel archive entry count ({len(infos)}) exceeds limit ({_MAX_XLSX_ENTRIES})"
+                )
+            total_streamed = 0
+            for info in infos:
+                name_l = info.filename.lower()
+                if any(marker in name_l for marker in _MACRO_MEMBER_MARKERS):
+                    raise ValueError(f"Macro/binary member '{info.filename}' is not allowed")
+                if info.file_size > 1024 * 1024 and info.compress_size > 0:
+                    ratio = info.file_size / info.compress_size
+                    if ratio > _MAX_XLSX_COMPRESSION_RATIO:
+                        raise ValueError(
+                            f"Excel archive compression ratio ({ratio:.1f}x) exceeds limit"
+                        )
+                with zf.open(info, "r") as member_fp:
+                    while True:
+                        chunk = member_fp.read(65536)
+                        if not chunk:
+                            break
+                        total_streamed += len(chunk)
+                        if total_streamed > max_bytes:
+                            raise ValueError(
+                                f"Excel archive uncompressed size exceeds limit ({max_bytes})"
+                            )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid .xlsx archive: {label}") from exc
 
 
 def _canonical_digest_value(val: object) -> str:
@@ -65,23 +134,33 @@ def _canonical_digest_value(val: object) -> str:
     if isinstance(val, (int, np.integer, float, np.floating)):
         f_val = float(val)
         return f"{f_val:.12g}" if np.isfinite(f_val) else str(val)
-    return str(val)
+    return str(val).replace("\r\n", "\n")
 
 
-def _row_integrity_digest(
-    row_idx: int, source_id: object, target_id: object, fuzzy_score: object
+def _row_integrity_digest_v2(
+    row_idx: int,
+    non_decision_cols: list[str],
+    row_values: Sequence[object],
 ) -> str:
     payload = json.dumps(
         {
             "row": row_idx,
-            "source_id": _canonical_digest_value(source_id),
-            "target_id": _canonical_digest_value(target_id),
-            "fuzzy_score": _canonical_digest_value(fuzzy_score),
+            "cols": non_decision_cols,
+            "values": [_canonical_digest_value(v) for v in row_values],
         },
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _manifest_hmac_tag(hmac_key: bytes, meta_fields: dict[str, Any], row_digests: list[str]) -> str:
+    material = json.dumps(
+        {"meta": meta_fields, "rows": row_digests},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(hmac_key, material, hashlib.sha256).hexdigest()
 
 
 def _safe_isna(val: Any) -> bool:
@@ -184,10 +263,15 @@ def export_review_xlsx(
     exploration_rate: float = 0.10,
     seed: int = 42,
     dropdown_options: str = _DECISIONS,
+    *,
+    hmac_key: bytes | None = None,
+    run_id: str | None = None,
 ) -> Path:
     """Write candidate pairs or review queue to an Excel (.xlsx) file for curation."""
     if not _DROPDOWN_RE.match(dropdown_options):
         raise ValueError(f"Invalid dropdown_options formula: {dropdown_options!r}")
+    if hmac_key is not None and len(hmac_key) == 0:
+        raise ValueError("hmac_key must not be empty")
 
     actual_policy: MappingPolicy | None = policy
     target_path: Path | str | None = None
@@ -204,9 +288,15 @@ def export_review_xlsx(
         raise ValueError("output_path or path must be specified")
 
     out_path = Path(target_path)
+    if out_path.suffix.lower() in _UNSUPPORTED_EXCEL_SUFFIXES:
+        raise ValueError(f"Unsupported Excel output format '{out_path.suffix.lower()}': {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    resolved_run_id = run_id
     if isinstance(results, MappingResult):
+        if resolved_run_id is None and isinstance(results.manifest, dict):
+            raw_rid = results.manifest.get("run_id")
+            resolved_run_id = str(raw_rid) if raw_rid is not None else None
         if actual_policy is not None:
             df = _prioritized_with_exploration(results, actual_policy, exploration_rate, seed)
         else:
@@ -333,7 +423,7 @@ def export_review_xlsx(
         max_len = max(len(str(c.value or "")) for c in col)
         ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 45)
 
-    # Hidden integrity manifest sheet for tamper detection on re-import
+    # Hidden integrity manifest sheet covering full non-decision schema & all cell values
     src_col = _resolve_id_col(
         df,
         source_id_col,
@@ -344,73 +434,186 @@ def export_review_xlsx(
         target_id_col,
         ("target_id", "target_erp_id", "target_account", "suggested_target", "right_id"),
     )
-    has_score = "fuzzy_score" in df.columns
+    non_decision_cols = [h for h in raw_headers if h != "decision"]
     ws_meta = wb.create_sheet(title=_MANIFEST_SHEET)
     ws_meta.sheet_state = "hidden"
     ws_meta.append(["row_idx", "row_sha256"])
+    row_digests: list[str] = []
     for idx in range(n_rows):
-        s_val = df.iloc[idx][src_col] if src_col else None
-        t_val = df.iloc[idx][tgt_col] if tgt_col else None
-        sc_val = df.iloc[idx]["fuzzy_score"] if has_score else None
-        ws_meta.append([idx, _row_integrity_digest(idx, s_val, t_val, sc_val)])
+        row_vals = [_desanitize_value(_sanitize_value(df.iloc[idx][c])) for c in non_decision_cols]
+        digest = _row_integrity_digest_v2(idx, non_decision_cols, row_vals)
+        row_digests.append(digest)
+        ws_meta.append([idx, digest])
 
-    meta_header = json.dumps(
-        {
-            "schema_version": 1,
-            "n_rows": n_rows,
-            "source_id_col": src_col or "",
-            "target_id_col": tgt_col or "",
-            "has_score": has_score,
-        },
-        sort_keys=True,
-    )
+    meta_fields: dict[str, Any] = {
+        "schema_version": 2,
+        "n_rows": n_rows,
+        "source_id_col": src_col or "",
+        "target_id_col": tgt_col or "",
+        "non_decision_cols": non_decision_cols,
+        "has_score": "fuzzy_score" in df.columns,
+        "run_id": resolved_run_id or "",
+        "hmac_signed": hmac_key is not None,
+    }
+    if hmac_key is not None:
+        meta_fields["hmac_sha256"] = _manifest_hmac_tag(
+            hmac_key,
+            {k: v for k, v in meta_fields.items() if k != "hmac_sha256"},
+            row_digests,
+        )
+    meta_header = json.dumps(meta_fields, sort_keys=True)
     ws_meta.cell(row=1, column=3, value=meta_header).data_type = "s"
 
-    wb.save(out_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".xlsx"
+    )
+    os.close(fd)
+    try:
+        wb.save(tmp_name)
+        os.replace(tmp_name, out_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
     return out_path
 
 
 def _verify_manifest_sheet(
-    in_path: Path,
+    in_source: pd.ExcelFile,
     frame: pd.DataFrame,
     *,
     require_manifest: bool,
-) -> None:
-    with pd.ExcelFile(in_path) as xf:
-        has_manifest = _MANIFEST_SHEET in xf.sheet_names
-        if not has_manifest:
-            if require_manifest:
-                raise ValueError("Review workbook integrity check failed: missing _manifest sheet")
-            return
-        meta_df = pd.read_excel(xf, sheet_name=_MANIFEST_SHEET, header=None)
+    hmac_key: bytes | None = None,
+    expected_run_id: str | None = None,
+) -> tuple[str | None, str | None] | None:
+    if hmac_key is not None and len(hmac_key) == 0:
+        raise ValueError("hmac_key must not be empty")
+    has_manifest = _MANIFEST_SHEET in in_source.sheet_names
+    if not has_manifest:
+        if require_manifest:
+            raise ValueError("Review workbook integrity check failed: missing _manifest sheet")
+        return None
+    meta_df = pd.read_excel(in_source, sheet_name=_MANIFEST_SHEET, header=None)
 
     if meta_df.empty or meta_df.shape[1] < 3:
         raise ValueError("Review workbook integrity check failed: malformed _manifest sheet")
-    meta = json.loads(str(meta_df.iloc[0, 2]))
+    try:
+        meta = json.loads(str(meta_df.iloc[0, 2]))
+    except json.JSONDecodeError as exc:
+        raise ValueError("Review workbook integrity check failed: invalid _manifest JSON") from exc
+
     expected_n = int(meta["n_rows"])
+    if len(meta_df) != expected_n + 1:
+        raise ValueError(
+            f"Review workbook integrity check failed: _manifest row count mismatch "
+            f"(expected {expected_n + 1}, found {len(meta_df)})"
+        )
     if len(frame) != expected_n:
         raise ValueError(
             f"Review workbook integrity check failed: expected {expected_n} rows, found {len(frame)}"
         )
-    src_col = str(meta["source_id_col"]) or None
-    tgt_col = str(meta["target_id_col"]) or None
-    has_score = bool(meta["has_score"])
 
+    manifest_hmac_signed = bool(meta.get("hmac_signed", False))
+    if hmac_key is not None and not manifest_hmac_signed:
+        raise ValueError(
+            "Review workbook integrity check failed: expected HMAC-signed _manifest sheet"
+        )
+    if manifest_hmac_signed and hmac_key is None:
+        raise ValueError(
+            "Review workbook integrity check failed: _manifest requires hmac_key verification"
+        )
+
+    manifest_run_id = str(meta.get("run_id", ""))
+    if expected_run_id is not None and not hmac.compare_digest(manifest_run_id, expected_run_id):
+        raise ValueError(
+            f"Review workbook integrity check failed: run_id mismatch "
+            f"(expected {expected_run_id!r}, found {manifest_run_id!r})"
+        )
+
+    schema_version = int(meta.get("schema_version", 1))
+    src_col = str(meta.get("source_id_col", "")) or None
+    tgt_col = str(meta.get("target_id_col", "")) or None
+
+    if schema_version < 2:
+        raise ValueError(
+            f"Review workbook integrity check failed: unsupported _manifest schema_version {schema_version}"
+        )
+
+    expected_cols = [str(c) for c in meta.get("non_decision_cols", [])]
+    actual_cols = [str(c) for c in frame.columns if str(c) != "decision"]
+    missing_cols = [c for c in expected_cols if c not in actual_cols]
+    if missing_cols:
+        raise ValueError(
+            "Review workbook integrity check failed: column schema modified "
+            f"(missing {missing_cols})"
+        )
+    added_cols = set(actual_cols) - set(expected_cols)
+    if manifest_hmac_signed and added_cols:
+        raise ValueError(
+            "Review workbook integrity check failed: column schema modified "
+            f"(unexpected column(s) added to HMAC-signed workbook: {sorted(added_cols)})"
+        )
+    shadow_cols = sorted(added_cols & _PROTECTED_SHADOW_COLS)
+    if shadow_cols:
+        raise ValueError(
+            "Review workbook integrity check failed: column schema modified "
+            f"(shadow column added: {shadow_cols})"
+        )
+
+    actual_digests: list[str] = []
     for idx in range(expected_n):
         expected_hash = str(meta_df.iloc[idx + 1, 1])
-        raw_s = frame.iloc[idx][src_col] if src_col and src_col in frame.columns else None
-        raw_t = frame.iloc[idx][tgt_col] if tgt_col and tgt_col in frame.columns else None
-        raw_sc = (
-            frame.iloc[idx]["fuzzy_score"] if has_score and "fuzzy_score" in frame.columns else None
-        )
-        s_val = _desanitize_value(raw_s)
-        t_val = _desanitize_value(raw_t)
-        sc_val = _desanitize_value(raw_sc)
-        actual_hash = _row_integrity_digest(idx, s_val, t_val, sc_val)
+        row_vals = [_desanitize_value(frame.iloc[idx][c]) for c in expected_cols]
+        actual_hash = _row_integrity_digest_v2(idx, expected_cols, row_vals)
         if not hmac.compare_digest(expected_hash, actual_hash):
             raise ValueError(
                 f"Review workbook integrity check failed: row {idx} tampered or modified"
             )
+        actual_digests.append(actual_hash)
+
+    if manifest_hmac_signed and hmac_key is not None:
+        recorded_mac = str(meta.get("hmac_sha256", ""))
+        expected_mac = _manifest_hmac_tag(
+            hmac_key,
+            {k: v for k, v in meta.items() if k != "hmac_sha256"},
+            actual_digests,
+        )
+        if not hmac.compare_digest(recorded_mac, expected_mac):
+            raise ValueError("Review workbook integrity check failed: invalid HMAC signature")
+
+    return (src_col, tgt_col)
+
+
+@overload
+def import_review_xlsx(
+    path: str | Path | None = None,
+    source_id_col: str = "source_id",
+    target_id_col: str = "target_id",
+    input_path: str | Path | None = None,
+    as_dataframe: Literal[False] = False,
+    *,
+    verify_manifest: bool = True,
+    require_manifest: bool = True,
+    strict_decisions: bool = False,
+    hmac_key: bytes | None = None,
+    expected_run_id: str | None = None,
+) -> ReviewDecisions: ...
+
+
+@overload
+def import_review_xlsx(
+    path: str | Path | None = None,
+    source_id_col: str = "source_id",
+    target_id_col: str = "target_id",
+    input_path: str | Path | None = None,
+    *,
+    as_dataframe: Literal[True],
+    verify_manifest: bool = True,
+    require_manifest: bool = True,
+    strict_decisions: bool = False,
+    hmac_key: bytes | None = None,
+    expected_run_id: str | None = None,
+) -> pd.DataFrame: ...
 
 
 def import_review_xlsx(
@@ -421,8 +624,10 @@ def import_review_xlsx(
     as_dataframe: bool = False,
     *,
     verify_manifest: bool = True,
-    require_manifest: bool = False,
+    require_manifest: bool = True,
     strict_decisions: bool = False,
+    hmac_key: bytes | None = None,
+    expected_run_id: str | None = None,
 ) -> ReviewDecisions | pd.DataFrame:
     """Read curated review decisions from an Excel (.xlsx) file with integrity verification."""
     resolved_path = path or input_path
@@ -433,17 +638,30 @@ def import_review_xlsx(
     if not in_path.exists():
         raise FileNotFoundError(f"Review file not found: {in_path}")
 
-    _validate_xlsx_file(in_path)
+    if in_path.suffix.lower() in _UNSUPPORTED_EXCEL_SUFFIXES:
+        raise ValueError(
+            f"Unsupported or macro-enabled Excel format '{in_path.suffix.lower()}': {in_path}"
+        )
 
-    with pd.ExcelFile(in_path) as excel_file:
+    raw_bytes = in_path.read_bytes()
+    _validate_xlsx_file(raw_bytes, suffix=in_path.suffix)
+
+    bound_cols: tuple[str | None, str | None] | None = None
+    with pd.ExcelFile(io.BytesIO(raw_bytes), engine="openpyxl") as excel_file:
         target_sheet = _SHEET if _SHEET in excel_file.sheet_names else excel_file.sheet_names[0]
         frame = pd.read_excel(excel_file, sheet_name=target_sheet)
 
-    if verify_manifest or require_manifest:
-        _verify_manifest_sheet(in_path, frame, require_manifest=require_manifest)
+        # Desanitize header names BEFORE manifest verification so sanitized headers round-trip cleanly
+        frame.columns = pd.Index([str(_desanitize_value(str(c))) for c in frame.columns])
 
-    # Desanitize header names that were sanitized during export
-    frame.columns = pd.Index([str(_desanitize_value(str(c))) for c in frame.columns])
+        if verify_manifest or require_manifest:
+            bound_cols = _verify_manifest_sheet(
+                excel_file,
+                frame,
+                require_manifest=require_manifest,
+                hmac_key=hmac_key,
+                expected_run_id=expected_run_id,
+            )
 
     if "decision" not in frame.columns:
         raise ValueError("review sheet missing columns: ['decision']")
@@ -456,9 +674,12 @@ def import_review_xlsx(
         "left_id",
         "source_key",
     )
-    actual_source_id_col = _resolve_id_col(frame, source_id_col, fallbacks)
+    if bound_cols is not None and bound_cols[0] is not None:
+        actual_source_id_col: str | None = bound_cols[0]
+    else:
+        actual_source_id_col = _resolve_id_col(frame, source_id_col, fallbacks)
 
-    if actual_source_id_col is None:
+    if actual_source_id_col is None or actual_source_id_col not in frame.columns:
         missing = sorted({source_id_col, "decision"} - set(frame.columns))
         raise ValueError(f"review sheet missing columns: {missing}")
 
@@ -482,11 +703,14 @@ def import_review_xlsx(
     if as_dataframe:
         return resolved
 
-    actual_target_id_col = _resolve_id_col(
-        resolved,
-        target_id_col,
-        ("target_id", "target_erp_id", "target_account", "suggested_target", "right_id"),
-    )
+    if bound_cols is not None and bound_cols[1] is not None:
+        actual_target_id_col: str | None = bound_cols[1]
+    else:
+        actual_target_id_col = _resolve_id_col(
+            resolved,
+            target_id_col,
+            ("target_id", "target_erp_id", "target_account", "suggested_target", "right_id"),
+        )
     outcomes: dict[str, bool] = {}
     pair_outcomes: dict[tuple[str, str], bool] = {}
     for _, row in resolved.iterrows():

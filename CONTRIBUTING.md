@@ -8,7 +8,7 @@ Thank you for your interest in contributing to `fuzzymatch-finance`! We welcome 
 
 1. **Accounting Conservation Laws**: Reconciled and unmatched transaction volumes and counts must strictly conserve balance sheet identities.
 2. **Deterministic Precedence**: Explicit financial rules must strictly take precedence over probabilistic fuzzy matching.
-3. **Reproducibility Mandate**: Every matching job and active learning session must generate deterministic cryptographic manifests (`config_hash`, `lexicon_hash`, `data_hash`).
+3. **Reproducibility Mandate**: Every `FinanceMappingJob` run must generate deterministic cryptographic manifests (`config_hash`, `lexicon_hash`, `data_hash`, `run_id`, `audit_root_hash`).
 
 ---
 

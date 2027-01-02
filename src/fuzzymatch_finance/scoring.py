@@ -57,29 +57,33 @@ _DEFAULT_DATE_CANDIDATES = (
 )
 
 
+_ALLOWED_TEXT_METHODS = (
+    "ratio",
+    "partial_ratio",
+    "token_sort_ratio",
+    "token_set_ratio",
+    "token_overlap",
+    "digit_run_similarity",
+    "jaro",
+    "jaro_winkler",
+)
+_ALLOWED_WEIGHT_KEYS = frozenset({"text", "amount", "date"})
+
+
 def _extract_field(
     row: Mapping[str, Any] | pd.Series,
     primary_key: str,
     candidates: tuple[str, ...],
 ) -> Any:
-    """Extract a field value by primary name or fallback candidates."""
-    if hasattr(row, "get"):
-        val = row.get(primary_key)
-        if val is not None:
-            return val
+    """Extract a field value by primary name, falling back only if primary key is absent."""
+    try:
+        return row[primary_key]
+    except (KeyError, IndexError, TypeError):
         for cand in candidates:
-            val = row.get(cand)
-            if val is not None:
-                return val
-    elif hasattr(row, "__getitem__"):
-        try:
-            return row[primary_key]
-        except (KeyError, IndexError):
-            for cand in candidates:
-                try:
-                    return row[cand]
-                except (KeyError, IndexError):
-                    continue
+            try:
+                return row[cand]
+            except (KeyError, IndexError, TypeError):
+                continue
     return None
 
 
@@ -132,8 +136,14 @@ class FinancialCompositeScorer:
         self.gated = gated
         self.normalize_legal = normalize_legal
 
-        # Setup weights (must be finite, non-negative, and sum to > 0)
+        # Setup weights (must be valid keys, finite, non-negative, and sum to > 0)
         raw_weights = weights or {"text": 0.5, "amount": 0.3, "date": 0.2}
+        unknown_keys = set(raw_weights) - _ALLOWED_WEIGHT_KEYS
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown weight key(s): {sorted(unknown_keys)}. "
+                f"Allowed: {sorted(_ALLOWED_WEIGHT_KEYS)}"
+            )
         for w in raw_weights.values():
             if not math.isfinite(w) or w < 0.0:
                 msg = (
@@ -149,8 +159,28 @@ class FinancialCompositeScorer:
 
         self.numeric_scorer = NumericProximityScorer(epsilon=self.amount_epsilon)
         self.date_scorer = DateWindowScorer(delta_days=self.date_delta_days)
-        self.rapid_fuzz = RapidFuzzScorer()
-        self.text_method = text_scorer if isinstance(text_scorer, str) else "token_sort_ratio"
+        self.rapid_fuzz = (
+            text_scorer if isinstance(text_scorer, RapidFuzzScorer) else RapidFuzzScorer()
+        )
+        if isinstance(text_scorer, str):
+            if text_scorer not in _ALLOWED_TEXT_METHODS:
+                raise ValueError(
+                    f"Unsupported text_scorer {text_scorer!r}. "
+                    f"Expected normalized similarity in {_ALLOWED_TEXT_METHODS}"
+                )
+            self.text_method = text_scorer
+        else:
+            self.text_method = "token_sort_ratio"
+        self._text_dispatch = {
+            "ratio": self.rapid_fuzz.ratio,
+            "partial_ratio": self.rapid_fuzz.partial_ratio,
+            "token_sort_ratio": self.rapid_fuzz.token_sort_ratio,
+            "token_set_ratio": self.rapid_fuzz.token_set_ratio,
+            "token_overlap": self.rapid_fuzz.token_overlap,
+            "digit_run_similarity": self.rapid_fuzz.digit_run_similarity,
+            "jaro": self.rapid_fuzz.jaro,
+            "jaro_winkler": self.rapid_fuzz.jaro_winkler,
+        }
 
     def score_record_pair(
         self,
@@ -173,7 +203,7 @@ class FinancialCompositeScorer:
             left_str = strip_legal_suffixes(left_str).strip()
             right_str = strip_legal_suffixes(right_str).strip()
 
-        score_text_fn = getattr(self.rapid_fuzz, self.text_method)
+        score_text_fn = self._text_dispatch[self.text_method]
         s_text = float(score_text_fn(left_str, right_str))
 
         # 2. Amount proximity

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,17 +15,30 @@ if TYPE_CHECKING:
     from .policy import MappingPolicy
 
 _FORMULA_PREFIXES = ("=", "@", "+", "-", "\t", "\r")
+_CTRL_PREFIX_RE = re.compile(r"^[\x00-\x1f\s]+")
 
 
 def _escape_csv_cell(val: Any) -> Any:
     if not isinstance(val, str):
         return val
     norm = val.replace("\r\n", "\n")
-    if norm.startswith(_FORMULA_PREFIXES) or norm.lstrip(" \t\r\n").startswith(
+    stripped = norm.lstrip("'")
+    if stripped.startswith(_FORMULA_PREFIXES) or _CTRL_PREFIX_RE.sub("", stripped).startswith(
         ("=", "@", "+", "-")
     ):
         return f"'{norm}"
     return norm
+
+
+def _unescape_csv_cell(val: Any) -> Any:
+    if isinstance(val, str) and val.startswith("'"):
+        rest = val[1:]
+        stripped = rest.lstrip("'")
+        if stripped.startswith(_FORMULA_PREFIXES) or _CTRL_PREFIX_RE.sub("", stripped).startswith(
+            ("=", "@", "+", "-")
+        ):
+            return rest
+    return val
 
 
 def _atomic_write_text(path: str | Path, text: str) -> None:

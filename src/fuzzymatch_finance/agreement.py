@@ -8,6 +8,8 @@ poisons the labels feeding the learning loop.
 
 from __future__ import annotations
 
+from collections import Counter
+
 
 def cohen_kappa(rater_a: list[str], rater_b: list[str]) -> float:
     """Cohen's kappa between two aligned rating sequences.
@@ -24,11 +26,11 @@ def cohen_kappa(rater_a: list[str], rater_b: list[str]) -> float:
         raise ValueError("cohen_kappa requires non-empty ratings")
 
     n = len(rater_a)
-    categories = sorted(set(rater_a) | set(rater_b))
+    counts_a = Counter(rater_a)
+    counts_b = Counter(rater_b)
+    categories = set(counts_a) | set(counts_b)
     po = sum(1 for a, b in zip(rater_a, rater_b, strict=True) if a == b) / n
-    pa = {c: rater_a.count(c) / n for c in categories}
-    pb = {c: rater_b.count(c) / n for c in categories}
-    pe = sum(pa[c] * pb[c] for c in categories)
+    pe = sum((counts_a[c] / n) * (counts_b[c] / n) for c in categories)
     if pe == 1.0:
         return 1.0
     return (po - pe) / (1.0 - pe)

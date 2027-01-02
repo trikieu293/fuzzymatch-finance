@@ -353,7 +353,7 @@ def test_stress_extraneous_user_columns_and_reordering(tmp_path: Path) -> None:
     p_extra = tmp_path / "extra_cols.xlsx"
     wb.save(p_extra)
 
-    dec = import_review_xlsx(p_extra)
+    dec = import_review_xlsx(p_extra, require_manifest=False)
     assert isinstance(dec, ReviewDecisions)
     assert len(dec) == 2
     assert dec["SRC_A"] is True

@@ -88,4 +88,4 @@ class TestImportReviewXlsx:
         p = tmp_path / "bad.xlsx"
         pd.DataFrame({"foo": [1]}).to_excel(p, sheet_name="review", index=False)
         with pytest.raises(ValueError, match="missing columns"):
-            import_review_xlsx(p)
+            import_review_xlsx(p, require_manifest=False)
