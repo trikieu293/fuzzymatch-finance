@@ -73,7 +73,7 @@ class TestCoreDependencyContract:
 
     def test_declares_core_dependency_with_version_floor(self) -> None:
         deps = _load_pyproject()["project"]["dependencies"]
-        assert any(d.startswith("fuzzymatch>=1.1.0") and "<2.0.0" in d for d in deps)
+        assert any(d.startswith("fuzzymatch-core>=1.1.1") and "<2.0.0" in d for d in deps)
 
     def test_no_internal_fuzzymatch_submodule_imports(self) -> None:
         import ast

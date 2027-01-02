@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 from .agreement import cohen_kappa, gold_set_report
 from .cli import (

@@ -26,7 +26,7 @@ from .rules import MappingRuleSet, _is_missing_or_placeholder
 
 _TRACKED_PACKAGES = (
     "fuzzymatch-finance",
-    "fuzzymatch",
+    "fuzzymatch-core",
     "pandas",
     "numpy",
     "rapidfuzz",
