@@ -4,6 +4,18 @@ All notable changes to **fuzzymatch-finance** are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [SemVer](https://semver.org/).
 
+## [1.1.1] - 2027-01-02
+
+PyPI distribution packaging release (no behavioral or API changes).
+
+### Changed
+- Updated core runtime dependency from `fuzzymatch>=1.1.0,<2.0.0` to `fuzzymatch-core>=1.1.1,<2.0.0` to resolve the PyPI namespace collision on `fuzzymatch` (Python import package remains `fuzzymatch`).
+- Updated `_TRACKED_PACKAGES` dependency fingerprinting to track `fuzzymatch-core`.
+- Added required `authors` field to `CITATION.cff` `references[0]` for CFF 1.2.0 schema compliance.
+
+### Added
+- Added `.github/workflows/publish.yml` for automated PyPI OIDC Trusted Publishing on published GitHub Releases.
+
 ## [1.1.0] - 2027-01-01
 
 Audit-remediation release strengthening SOX/IFRS controls, workbook manifest integrity, Segregation of Duties, DENY rule persistence, identifier validation, and packaging compatibility with `fuzzymatch>=1.1.0,<2.0.0`.

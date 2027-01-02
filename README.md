@@ -35,7 +35,7 @@ cd fuzzymatch-finance
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.11+ and `fuzzymatch>=1.1.0,<2.0.0`.
+Requires Python 3.11+ and `fuzzymatch-core>=1.1.1,<2.0.0` (imported as `fuzzymatch`).
 
 ## Core Workflow: Rule-First with Fuzzy Fallback
 
@@ -214,10 +214,10 @@ Every `MappingResult` embeds a full 256-bit SHA-256 manifest paired with a hash-
   "config_hash": "<sha256-hex>",
   "lexicon_hash": "<sha256-hex>",
   "data_hash": "<sha256-hex>",
-  "code_version": "fuzzymatch-finance@1.1.0+fuzzymatch@1.1.0",
+  "code_version": "fuzzymatch-finance@1.1.1+fuzzymatch@1.1.1",
   "deps_fingerprint": "<sha256-hex>",
-  "finance_version": "1.1.0",
-  "fuzzymatch_version": "1.1.0",
+  "finance_version": "1.1.1",
+  "fuzzymatch_version": "1.1.1",
   "timestamp": "2026-11-05T12:00:00+00:00",
   "rows_source": 100,
   "rows_target": 250,
@@ -245,7 +245,7 @@ python -m ruff check src tests
 @software{fuzzymatch_finance2026,
   author = {Tri Kieu},
   title = {fuzzymatch-finance: FP&A & Financial Entity Resolution Workflows},
-  version = {1.1.0},
+  version = {1.1.1},
   year = {2026},
   url = {https://github.com/trikieu293/fuzzymatch-finance}
 }

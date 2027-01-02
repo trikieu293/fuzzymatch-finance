@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software in your research, please cite it using these metadata."
 title: "fuzzymatch-finance: Deterministic & Probabilistic Chart-of-Accounts Mapping"
-version: 1.1.0
-date-released: 2027-01-01
+version: 1.1.1
+date-released: 2027-01-02
 authors:
   - family-names: "Kieu"
     given-names: "Tri"
@@ -17,5 +17,8 @@ keywords:
   - "accounting reconciliation"
 references:
   - type: software
-    title: "fuzzymatch: Industrial-scale Text Fuzzy Mapping and Entity Resolution"
-    version: 1.1.0
+    title: "fuzzymatch-core: Industrial-scale Text Fuzzy Mapping and Entity Resolution"
+    version: 1.1.1
+    authors:
+      - family-names: "Kieu"
+        given-names: "Tri"
