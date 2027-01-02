@@ -134,7 +134,7 @@ def _canonical_digest_value(val: object) -> str:
     if isinstance(val, (int, np.integer, float, np.floating)):
         f_val = float(val)
         return f"{f_val:.12g}" if np.isfinite(f_val) else str(val)
-    return str(val).replace("\r\n", "\n")
+    return str(val).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _row_integrity_digest_v2(
@@ -211,7 +211,7 @@ def _sanitize_value(val: Any) -> Any:
         return None
     if isinstance(val, (int, np.integer, float, np.floating, bool)):
         return val
-    s_val = str(val).replace("\r\n", "\n")
+    s_val = str(val).replace("\r\n", "\n").replace("\r", "\n")
     if _is_formula_trigger(s_val.lstrip("'")):
         return f"'{s_val}"
     return s_val
